@@ -138,13 +138,29 @@ def _format_similar_incidents_for_prompt(incidents: list[dict]) -> str:
    - Why it was escalated: {inc["override_reason"]}
    - Similarity: {1 - inc["distance"]:.2f}
 """)
-        else:
+        elif inc.get("outcome") in ("rolled_back", "escalated_verification_failed"):
             lines.append(f"""
-{i}. ✓ Similar incident (successfully resolved):
+{i}. ⚠️ CAUTION — Similar incident where the action did NOT fix the problem:
+   - Alert: {inc["trigger"]}
+   - Diagnosis: {inc["root_cause"]} (confidence {inc["confidence"]:.2f})
+   - Action taken: {inc["action_taken"]} → {inc["outcome"]}
+   - Similarity: {1 - inc["distance"]:.2f}
+""")
+        elif inc.get("outcome") == "auto_resolved":
+            lines.append(f"""
+{i}. ✓ Similar incident (verified resolved):
    - Alert: {inc["trigger"]}
    - Root cause: {inc["root_cause"]} (confidence {inc["confidence"]:.2f})
    - Reasoning: {inc["reasoning"][:100]}...
    - Action: {inc["action_taken"]} → {inc["outcome"]}
+   - Similarity: {1 - inc["distance"]:.2f}
+""")
+        else:
+            lines.append(f"""
+{i}. Similar incident (outcome: {inc.get("outcome")}, not a verified fix):
+   - Alert: {inc["trigger"]}
+   - Diagnosis: {inc["root_cause"]} (confidence {inc["confidence"]:.2f})
+   - Action: {inc["action_taken"]}
    - Similarity: {1 - inc["distance"]:.2f}
 """)
 
@@ -426,9 +442,10 @@ Recommended Action: {hypothesis.get("action", "IGNORE")}
 {logs_section}
 {metrics_section}
 
-Re-analyze the incident with this additional context. Update your diagnosis if
-the new information changes your assessment, or increase confidence if it confirms
-your initial hypothesis.
+Re-analyze the incident with this additional context to confirm or refute the
+initial hypothesis. Change the diagnosis if the new information contradicts it.
+Raise confidence only if the new context directly supports it; do not raise it
+just because you formed the hypothesis earlier.
 
 Provide your updated analysis in the standard JSON format.
 """

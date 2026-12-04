@@ -192,7 +192,7 @@ OpenAI) over four read-only tools:
 
 | Tool | Reads |
 |------|-------|
-| `search_logs(service, window_minutes, pattern?, max_lines?)` | Container logs via Docker `logs`, optional regex, newest first |
+| `search_logs(service, window_minutes, pattern?, max_lines?)` | Container logs via Docker `logs`, optional `|`-separated literal terms (not a regex), newest first |
 | `query_metric(template, service, window_minutes)` | Prometheus `query_range` for one of `error_rate`, `latency_p99`, `memory_bytes`, `restarts`, `goroutines` |
 | `recent_changes(service, window_minutes)` | Docker inspect + events: create/start/restart/die/oom/kill, image changes |
 | `similar_incidents(query_text, k?)` | pgvector search, including human override status |
@@ -208,8 +208,9 @@ Guardrails are enforced in code, not only in the prompt:
   values, credentials in connection strings, `sk-…`, `ghp_…`, AWS keys, JWTs)
   are redacted from every result, which is then capped at
   `TOOL_MAX_OUTPUT_BYTES` (8 KB) with `"truncated": true`.
-- **Bounded time.** Each call has a `TOOL_TIMEOUT_S` (5 s) timeout. Regex
-  patterns are length-limited and nested quantifiers are rejected.
+- **Bounded time.** Each call has a `TOOL_TIMEOUT_S` (5 s) timeout. Log filters
+  are literal terms, never model-supplied regex: a regex like `(a|aa)+$` could
+  backtrack for minutes, and Python's `re` cannot be interrupted by a timeout.
 - **Errors don't raise.** A failed call returns `{"error": ...}` to the model.
 - **Budget per investigation:** at most `INVESTIGATION_MAX_TOOL_CALLS` (6) tool
   calls and `INVESTIGATION_TOOL_BUDGET_S` (30 s) of exploration, across graph

@@ -177,10 +177,24 @@ async def test_search_logs_newest_first_with_filter():
 
 
 @pytest.mark.asyncio
-async def test_search_logs_rejects_redos_pattern():
-    r = await tools.run_tool("search_logs",
-                             {"service": SERVICE, "window_minutes": 5, "pattern": "(a+)+$"})
-    assert "nested quantifiers" in r["error"]
+@pytest.mark.parametrize("pattern", ["(a+)+$", "(a|aa)+$", "(.*a){20}"])
+async def test_search_logs_pattern_is_literal_so_no_redos(pattern):
+    """Classic catastrophic-backtracking regexes are treated as literal text: fast, no match."""
+    evil_line = "2026-12-04T10:00:00Z ERROR " + "a" * 400 + "!"
+    with patch.object(enrichment, "_docker_client", _docker_with_logs(evil_line)):
+        t0 = time.monotonic()
+        r = await tools.run_tool("search_logs",
+                                 {"service": SERVICE, "window_minutes": 5, "pattern": pattern})
+    assert time.monotonic() - t0 < 0.5
+    assert r["lines_matched"] == 0
+
+
+@pytest.mark.asyncio
+async def test_search_logs_alternative_terms():
+    with patch.object(enrichment, "_docker_client", _docker_with_logs(LOGS)):
+        r = await tools.run_tool("search_logs", {"service": SERVICE, "window_minutes": 5,
+                                                 "pattern": "PANIC | boot"})
+    assert [ln.split(" ", 1)[1] for ln in r["lines"]] == ["ERROR panic: nil map", "INFO boot"]
 
 
 @pytest.mark.asyncio

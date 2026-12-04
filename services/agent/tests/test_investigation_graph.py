@@ -422,3 +422,20 @@ def test_postmortem_renders_investigation_evidence():
 
     analysis["rag_metadata"] = {}
     assert "Investigation Evidence" not in postmortem.generate(analysis)
+
+
+def test_similar_incidents_prompt_labels_follow_outcome():
+    """Rolled-back or failed precedents must not be presented as successful fixes."""
+    base = {"trigger": "HighErrorRate", "root_cause": "memory_leak", "confidence": 0.9,
+            "action_taken": "RESTART", "reasoning": "r", "distance": 0.1,
+            "override_status": "none", "override_reason": None}
+    text = ig._format_similar_incidents_for_prompt([
+        {**base, "outcome": "rolled_back"},
+        {**base, "outcome": "auto_resolved"},
+        {**base, "outcome": "ignored"},
+    ])
+    blocks = text.split("\n\n")
+    assert "did NOT fix" in text and "rolled_back" in text
+    assert text.count("verified resolved") == 1
+    assert "successfully resolved" not in text
+    assert "not a verified fix" in blocks[-1] or "not a verified fix" in text

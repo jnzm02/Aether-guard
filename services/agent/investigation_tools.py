@@ -13,7 +13,8 @@ Guardrails enforced in code (not only in the prompt):
   - PromQL is never written by the LLM: it picks a template NAME from a fixed table.
   - Every result is passed through secret redaction, then capped at
     TOOL_MAX_OUTPUT_BYTES with an explicit "truncated": true flag.
-  - Every call runs under a TOOL_TIMEOUT_S timeout.
+  - Every call runs under a TOOL_TIMEOUT_S timeout; log filters are literal
+    terms, never model-supplied regex (no catastrophic backtracking).
   - Failures come back as {"error": "..."} — a tool never raises into the loop.
 
 Environment variables:
@@ -180,21 +181,32 @@ def _cap_output(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
 # Tool: search_logs
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Reject nested quantifiers like (a+)+ / (.*)* — classic catastrophic backtracking.
-_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)\s*[+*{]")
+def _compile_pattern(pattern: Any) -> list[str] | None:
+    """
+    Parse the filter into lowercase literal terms ("error|panic" → any of them).
 
-
-def _compile_pattern(pattern: Any) -> re.Pattern[str] | None:
+    Deliberately NOT a regex: a model-chosen regex can backtrack catastrophically
+    (e.g. "(a|aa)+$") and Python's re cannot be interrupted by a timeout, which
+    would freeze the agent's event loop. Substring matching is linear.
+    """
     if pattern is None or pattern == "":
         return None
     if not isinstance(pattern, str) or len(pattern) > MAX_PATTERN_CHARS:
         raise ToolInputError(f"pattern must be a string of at most {MAX_PATTERN_CHARS} chars")
-    if _NESTED_QUANTIFIER_RE.search(pattern):
-        raise ToolInputError("pattern rejected: nested quantifiers are not allowed")
-    try:
-        return re.compile(pattern, re.IGNORECASE)
-    except re.error as exc:
-        raise ToolInputError(f"invalid regex: {exc}") from exc
+    terms = [t.strip().lower() for t in pattern.split("|") if t.strip()]
+    if not terms:
+        raise ToolInputError("pattern has no search terms")
+    return terms
+
+
+def _filter_lines(lines: list[str], terms: list[str] | None) -> list[str]:
+    """Cap line length, keep lines containing any term (case-insensitive), newest first."""
+    out = []
+    for ln in reversed(lines):
+        ln = ln[:MAX_LOG_LINE_CHARS]
+        if terms is None or any(t in ln.lower() for t in terms):
+            out.append(ln)
+    return out
 
 
 async def search_logs(
@@ -203,10 +215,10 @@ async def search_logs(
     pattern: str | None = None,
     max_lines: int = 200,
 ) -> dict[str, Any]:
-    """Container logs for an allowlisted service, optional regex filter, newest first."""
+    """Container logs for an allowlisted service, optional term filter, newest first."""
     container = _check_service(service)
     window = _check_window(window_minutes)
-    regex = _compile_pattern(pattern)
+    terms = _compile_pattern(pattern)
     if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
         raise ToolInputError("max_lines must be a positive integer")
     max_lines = min(max_lines, MAX_LOG_LINES)
@@ -215,14 +227,15 @@ async def search_logs(
     lines = await asyncio.get_running_loop().run_in_executor(
         None, enrichment.read_container_logs, container, window, MAX_LOG_LINES * 4
     )
-    matched = [ln[:MAX_LOG_LINE_CHARS] for ln in lines if regex is None or regex.search(ln)]
-    newest_first = list(reversed(matched))
+    newest_first = await asyncio.get_running_loop().run_in_executor(
+        None, _filter_lines, lines, terms
+    )
     return {
         "service": service,
         "window_minutes": window,
         "pattern": pattern,
         "lines_scanned": len(lines),
-        "lines_matched": len(matched),
+        "lines_matched": len(newest_first),
         "lines": newest_first[:max_lines],
     }
 
@@ -447,14 +460,16 @@ def tool_specs() -> list[dict[str, Any]]:
             "name": "search_logs",
             "description": (
                 "Read recent container log lines for a monitored service, newest first. "
-                "Optionally filter with a case-insensitive regex (e.g. 'error|panic'). Read-only."
+                "Optionally filter by case-insensitive literal terms separated by '|' "
+                "(e.g. 'error|panic|timeout'); this is not a regex. Read-only."
             ),
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "service": service_prop,
                     "window_minutes": window_prop,
-                    "pattern": {"type": "string", "description": "Optional regex filter."},
+                    "pattern": {"type": "string",
+                                "description": "Optional literal terms, '|'-separated (not a regex)."},
                     "max_lines": {"type": "integer", "minimum": 1, "maximum": MAX_LOG_LINES},
                 },
                 "required": ["service", "window_minutes"],
