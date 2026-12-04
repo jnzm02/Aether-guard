@@ -156,6 +156,46 @@ def fetch_container_logs(container_name: str, tail: int = 100) -> list[str]:
         return [f"[log fetch error: {exc}]"]
 
 
+class LogSourceUnavailable(OSError):
+    """The Docker socket is not connected, so container logs cannot be read."""
+
+
+# I/O-level failures a log/metric read can legitimately hit. Callers that want
+# graceful degradation catch THESE, never bare Exception, so programming errors
+# (AttributeError, TypeError, NameError …) still surface.
+# requests.RequestException (used by docker-py) subclasses OSError.
+SOURCE_IO_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    docker.errors.DockerException,
+    httpx.HTTPError,
+    asyncio.TimeoutError,
+)
+
+
+def read_container_logs(
+    container_name: str,
+    since_minutes: int | None = None,
+    tail: int = 200,
+) -> list[str]:
+    """
+    Read recent log lines from a container. READ-ONLY (Docker `logs` API only).
+
+    Unlike fetch_container_logs(), this does not turn failures into fake log
+    lines: it raises LogSourceUnavailable / docker.errors.* / OSError so the
+    caller can tell "no data" apart from "source broken".
+
+    Returns lines oldest → newest, each prefixed with its Docker timestamp.
+    """
+    if _docker_client is None:
+        raise LogSourceUnavailable("Docker socket unavailable")
+    container = _docker_client.containers.get(container_name)
+    kwargs: dict[str, Any] = {"tail": tail, "timestamps": True}
+    if since_minutes is not None:
+        kwargs["since"] = int(datetime.now(timezone.utc).timestamp()) - since_minutes * 60
+    raw: bytes = container.logs(**kwargs)
+    return raw.decode("utf-8", errors="replace").splitlines()
+
+
 async def enrich_alert(raw_alert: dict[str, Any], generate_id: bool = True) -> dict[str, Any]:
     """
     Enrich a raw Alertmanager alert with Prometheus metrics and container logs.

@@ -14,8 +14,10 @@ Environment variables:
   RAG_CONFIDENCE_THRESHOLD: Min confidence to finalize (default: 0.75)
 """
 
+import asyncio
 import logging
 import os
+import re
 from typing import TypedDict, Literal
 from datetime import datetime, timezone
 
@@ -57,6 +59,11 @@ class GraphState(TypedDict):
 
     # Error tracking (for graceful degradation)
     retrieval_failed: bool
+
+    # Output of the finalize node. LangGraph only keeps keys declared on the
+    # state, so the final analysis must live under a declared key — returning
+    # top-level analysis fields from a node silently drops them.
+    final_output: dict
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -125,43 +132,82 @@ def _format_similar_incidents_for_prompt(incidents: list[dict]) -> str:
     return "\n".join(lines)
 
 
+EXTENDED_LOG_MINUTES = 10
+EXTENDED_LOG_TAIL = 200
+REFINE_LOG_MAX_LINES = int(os.getenv("RAG_REFINE_LOG_MAX_LINES", "60"))
+_LOG_LINE_MAX_CHARS = 300
+
+_SIGNIFICANT_LOG_RE = re.compile(
+    r"\b(error|err|fatal|panic|exception|traceback|critical|warn(ing)?|oom|killed|timeout|refused)\b",
+    re.IGNORECASE,
+)
+
+
+async def _fetch_logs_since(container_name: str, since_minutes: int, tail: int) -> list[str]:
+    """Read container logs off the event loop (docker-py is blocking)."""
+    return await asyncio.get_running_loop().run_in_executor(
+        None, enrichment.read_container_logs, container_name, since_minutes, tail
+    )
+
+
 async def _gather_extended_logs() -> str | None:
     """
-    Fetch extended log window (last 10min instead of 5min).
+    Fetch an extended log window (last 10 min, up to 200 lines) from the
+    configured TARGET_CONTAINER.
 
-    Per-source graceful degradation: Returns None if fails, doesn't raise.
+    Graceful degradation is limited to I/O failures (Docker socket down,
+    container missing, timeout) → None. Programming errors propagate: the
+    previous `except Exception` hid a call to a non-existent function for months.
     """
     try:
-        logs = await enrichment.fetch_logs(
-            container_name="target-service",
-            since_minutes=10,  # Wider window than default (5min)
-            tail=200,
+        lines = await _fetch_logs_since(
+            enrichment.TARGET_CONTAINER, EXTENDED_LOG_MINUTES, EXTENDED_LOG_TAIL
         )
-        return "\n".join(logs) if logs else None
-    except Exception as exc:
-        log.warning("Failed to fetch extended logs: %s", exc)
+    except enrichment.SOURCE_IO_ERRORS as exc:
+        log.warning("Extended logs unavailable: %s", exc)
         return None
+    return "\n".join(lines) if lines else None
 
 
 async def _gather_extended_metrics() -> dict | None:
     """
-    Fetch extended Prometheus metrics (30min window instead of 5min).
+    Re-query the golden-signal snapshot at refine time (it may have moved since
+    the alert was enriched). Returns None when Prometheus produced no values.
 
-    Per-source graceful degradation: Returns None if fails, doesn't raise.
+    fetch_prometheus_snapshot() already degrades per query (a failed query →
+    None value), so here we only need to detect "nothing came back".
     """
     try:
-        # Use enrichment module's existing Prometheus queries but with wider window
-        # This is a simplified version - in production you'd query query_range for trends
-        metrics = await enrichment.fetch_metrics(job="target-service")
-        if metrics:
-            return {
-                "note": "Extended 30min window (implementation simplified for demo)",
-                **metrics,
-            }
+        snapshot = await enrichment.fetch_prometheus_snapshot()
+    except enrichment.SOURCE_IO_ERRORS as exc:
+        log.warning("Extended metrics unavailable: %s", exc)
         return None
-    except Exception as exc:
-        log.warning("Failed to fetch extended metrics: %s", exc)
-        return None
+    values = {k: v for k, v in snapshot.items() if v is not None}
+    return values or None
+
+
+def _budget_log_lines(text: str, max_lines: int = REFINE_LOG_MAX_LINES) -> str:
+    """
+    Fit a log blob into a line budget, keeping the most useful lines.
+
+    Priority: error/warn-like lines (newest first), then the most recent other
+    lines. Kept lines are emitted in their original chronological order, each
+    capped at _LOG_LINE_MAX_CHARS, with a marker saying how many were dropped.
+    """
+    lines = text.splitlines()
+    if len(lines) <= max_lines:
+        return "\n".join(ln[:_LOG_LINE_MAX_CHARS] for ln in lines)
+
+    significant = [i for i, ln in enumerate(lines) if _SIGNIFICANT_LOG_RE.search(ln)]
+    keep: set[int] = set(significant[-max_lines:])
+    for i in range(len(lines) - 1, -1, -1):
+        if len(keep) >= max_lines:
+            break
+        keep.add(i)
+
+    omitted = len(lines) - len(keep)
+    kept = [lines[i][:_LOG_LINE_MAX_CHARS] for i in sorted(keep)]
+    return f"[{omitted} lower-priority log lines omitted]\n" + "\n".join(kept)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -203,7 +249,7 @@ async def form_hypothesis(state: GraphState) -> dict:
     - Similar incidents with EXPLICIT framing of overridden ones as cautions
     """
     from prompt import build_user_prompt
-    from agent import call_claude
+    from agent import call_llm
 
     # Build similar incidents context
     similar_context = _format_similar_incidents_for_prompt(state["similar_incidents"])
@@ -226,7 +272,7 @@ mistake might apply here).
 Provide your analysis in the standard JSON format.
 """
 
-    analysis = await call_claude(enhanced_prompt, attempt=1)
+    analysis = await call_llm(enhanced_prompt, attempt=1)
 
     log.info(
         "Initial hypothesis formed (confidence %.2f, %d similar incidents retrieved)",
@@ -273,8 +319,8 @@ async def gather_more_context(state: GraphState) -> dict:
 
     Per-source graceful degradation: Each source fails independently.
     Sources:
-    - Extended log window (last 10min instead of 5min)
-    - Extended metrics window (30min instead of 5min)
+    - Extended log window (last 10 min of the configured TARGET_CONTAINER)
+    - Golden-signal metrics re-queried at refine time
     - Alert annotations (already in payload, included for completeness)
     """
     # Fetch extended logs (independent failure)
@@ -314,7 +360,7 @@ async def refine_hypothesis(state: GraphState) -> dict:
     Re-analyze with additional context, updating hypothesis and confidence.
     """
     from prompt import build_user_prompt
-    from agent import call_claude
+    from agent import call_llm
 
     hypothesis = state["hypothesis"]
     similar_context = _format_similar_incidents_for_prompt(state["similar_incidents"])
@@ -326,17 +372,17 @@ async def refine_hypothesis(state: GraphState) -> dict:
     # Format additional context sections
     logs_section = ""
     if additional_context.get("extended_logs"):
-        logs_snippet = additional_context["extended_logs"][:500]
+        logs_snippet = _budget_log_lines(additional_context["extended_logs"])
         logs_section = f"""
-## Extended Logs (last 10min)
-{logs_snippet}...
+## Extended Logs (last {EXTENDED_LOG_MINUTES} min, errors/warnings prioritised)
+{logs_snippet}
 """
 
     metrics_section = ""
     if additional_context.get("extended_metrics"):
         metrics = additional_context["extended_metrics"]
         metrics_section = f"""
-## Extended Metrics (30min window)
+## Current Metrics (re-queried at refine time)
 {metrics}
 """
 
@@ -361,7 +407,7 @@ your initial hypothesis.
 Provide your updated analysis in the standard JSON format.
 """
 
-    refined_analysis = await call_claude(refined_prompt, attempt=1)
+    refined_analysis = await call_llm(refined_prompt, attempt=1)
 
     new_confidence = refined_analysis.get("confidence", 0.0)
     log.info(
@@ -398,13 +444,15 @@ def finalize(state: GraphState) -> dict:
     )
 
     return {
-        **hypothesis,  # analysis, root_cause, confidence, action, reasoning, ...
-        "rag_metadata": {
-            "similar_incidents_retrieved": len(state["similar_incidents"]),
-            "citations": citations,
-            "iteration_count": state["iteration_count"],
-            "iteration_cap_reached": iteration_cap_reached,
-            "retrieval_failed": state.get("retrieval_failed", False),
+        "final_output": {
+            **hypothesis,  # analysis, root_cause, confidence, action, reasoning, ...
+            "rag_metadata": {
+                "similar_incidents_retrieved": len(state["similar_incidents"]),
+                "citations": citations,
+                "iteration_count": state["iteration_count"],
+                "iteration_cap_reached": iteration_cap_reached,
+                "retrieval_failed": state.get("retrieval_failed", False),
+            },
         }
     }
 
@@ -494,6 +542,7 @@ async def run_investigation_graph(alert: dict) -> dict:
         "additional_context": None,
         "iteration_count": 0,
         "retrieval_failed": False,
+        "final_output": {},
     }
 
     # Run graph
@@ -511,8 +560,10 @@ async def run_investigation_graph(alert: dict) -> dict:
         result.get("confidence", 0.0)
     )
 
-    # Extract final hypothesis from result
-    final_output = result.copy()
+    # The analysis produced by the finalize node (not the raw graph state).
+    final_output = dict(result["final_output"])
+    if "action" not in final_output:
+        raise ValueError("Investigation graph finished without an action")
 
     # Add timing metadata
     if "rag_metadata" in final_output:
