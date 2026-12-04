@@ -7,6 +7,7 @@ reach the LLM at all. Docker and Prometheus are mocked at the client layer, so
 these tests exercise the real enrichment functions.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -193,3 +194,231 @@ def test_log_budget_preserves_chronological_order():
 def test_log_budget_passthrough_when_small():
     text = "INFO a\nINFO b"
     assert ig._budget_log_lines(text, max_lines=10) == text
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 3: bounded read-only tool loop (INVESTIGATION_TOOLS_ENABLED=true)
+# ─────────────────────────────────────────────────────────────────────────────
+
+import json  # noqa: E402
+
+import investigation_loop  # noqa: E402
+import investigation_tools  # noqa: E402
+from llm_provider import LLMProvider, ToolCall, ToolTurn  # noqa: E402
+
+
+class FakeToolProvider(LLMProvider):
+    """Scripted provider: each script entry is a list of (tool, args) calls or a final dict/str."""
+
+    def __init__(self, script):
+        super().__init__("fake")
+        self.script = list(script)
+        self.turns = 0
+        self.seen_messages = []
+
+    async def generate(self, system, user, max_tokens=1024):  # pragma: no cover
+        raise AssertionError("tool loop must not use generate()")
+
+    async def generate_with_tools(self, system, messages, tools, max_tokens=2048):
+        self.turns += 1
+        self.seen_messages = list(messages)
+        step = self.script.pop(0) if self.script else [("search_logs", {})]
+        if isinstance(step, list):
+            calls = [ToolCall(id=f"c{self.turns}_{i}", name=n, arguments=a)
+                     for i, (n, a) in enumerate(step)]
+            return ToolTurn("", calls, "tool_use", {"role": "assistant", "calls": len(calls)},
+                            {"input_tokens": 10, "output_tokens": 5})
+        text = step if isinstance(step, str) else json.dumps(step)
+        return ToolTurn(text, [], "end_turn", {"role": "assistant", "content": text},
+                        {"input_tokens": 10, "output_tokens": 5})
+
+    def user_message(self, text):
+        return {"role": "user", "content": text}
+
+    def tool_results_messages(self, results):
+        return [{"role": "tool", "id": r.call_id, "content": r.content, "error": r.is_error}
+                for r in results]
+
+    def get_provider_name(self):
+        return "fake"
+
+
+def _final(confidence=0.9, action="ROLLBACK", root_cause="bad_deployment", ids=("E1",)):
+    return {"analysis": "image changed right before errors", "root_cause": root_cause,
+            "confidence": confidence, "action": action, "reasoning": "deploy regression",
+            "slo_impact": "availability", "recommended_followup": "check release",
+            "evidence_ids": list(ids)}
+
+
+def _counting_tool(result):
+    calls = []
+
+    async def tool(**kwargs):
+        calls.append(kwargs)
+        return dict(result)
+    return tool, calls
+
+
+SVC = "test-container"
+
+
+async def _run_with_tools(provider, monkeypatch, tools_patch, initial_conf=0.5):
+    monkeypatch.setenv("INVESTIGATION_TOOLS_ENABLED", "true")
+    monkeypatch.setenv("TARGET_CONTAINER", SVC)
+    llm = AsyncMock(return_value=_llm_result(initial_conf))
+    with patch("agent.call_llm", llm), \
+         patch("agent.get_llm_provider", return_value=provider), \
+         patch.object(ig, "generate_embedding", AsyncMock(return_value=[0.0])), \
+         patch.object(ig, "get_storage", _fake_storage), \
+         patch.object(ig, "gather_more_context", AsyncMock(side_effect=AssertionError(
+             "old context path must not run when tools are enabled"))), \
+         patch.dict(investigation_tools.TOOLS, tools_patch):
+        return await ig.run_investigation_graph(ALERT), llm
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_follows_lead_and_records_evidence(monkeypatch):
+    changes, change_calls = _counting_tool({
+        "service": SVC, "window_minutes": 15, "image_changed_in_window": True,
+        "restart_count": 1, "oom_killed": False, "events": [{"action": "start"}]})
+    logs, _ = _counting_tool({"lines": ["ERROR nil map"], "lines_matched": 1,
+                              "lines_scanned": 50, "window_minutes": 10})
+    provider = FakeToolProvider([
+        [("recent_changes", {"service": SVC, "window_minutes": 15})],
+        [("search_logs", {"service": SVC, "window_minutes": 10, "pattern": "error"})],
+        _final(ids=["E1"]),
+    ])
+    result, llm = await _run_with_tools(
+        provider, monkeypatch, {"recent_changes": changes, "search_logs": logs})
+
+    assert llm.await_count == 1  # only the initial hypothesis used the single-call path
+    assert result["action"] == "ROLLBACK" and result["confidence"] == pytest.approx(0.9)
+    assert "evidence_ids" not in result
+
+    # Evidence = what the tool returned (not model text), only the cited call.
+    assert [e["evidence_id"] for e in result["evidence"]] == ["E1"]
+    ev = result["evidence"][0]
+    assert ev["tool"] == "recent_changes"
+    assert ev["arguments"] == {"service": SVC, "window_minutes": 15}
+    assert "image_changed=True" in ev["summary"]
+
+    meta = result["rag_metadata"]
+    assert meta["tools_enabled"] is True
+    assert [c["tool"] for c in meta["tool_calls"]] == ["recent_changes", "search_logs"]
+    assert meta["tool_calls_used"] == 2 and meta["tool_budget_exhausted"] is False
+    assert meta["llm_usage"]["llm_calls"] == 3
+    assert change_calls == [{"service": SVC, "window_minutes": 15}]
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_stops_at_call_budget_and_finalizes(monkeypatch):
+    monkeypatch.setattr(investigation_loop, "MAX_TOOL_CALLS", 6)
+    tool, calls = _counting_tool({"lines": [], "lines_matched": 0, "lines_scanned": 0,
+                                  "window_minutes": 5})
+    args = {"service": SVC, "window_minutes": 5}
+    # Two turns of 4 calls each (8 requested, budget 6), then the answer once told to stop.
+    provider = FakeToolProvider([[("search_logs", args)] * 4, [("search_logs", args)] * 4,
+                                 _final(0.8, ids=["E6", "E7"])])
+    result, _ = await _run_with_tools(provider, monkeypatch, {"search_logs": tool})
+
+    assert len(calls) == 6, "tool calls beyond the budget must not execute"
+    meta = result["rag_metadata"]
+    assert meta["tool_calls_used"] == 6 and meta["tool_budget_exhausted"] is True
+    assert len(meta["tool_calls"]) == 6
+    # E7 was never executed, so it cannot appear as evidence.
+    assert [e["evidence_id"] for e in result["evidence"]] == ["E6"]
+    # Over-budget calls got an explicit error result, and the model was told to stop.
+    tool_msgs = [m for m in provider.seen_messages if m.get("role") == "tool"]
+    assert sum(m["error"] for m in tool_msgs) == 2
+    assert investigation_loop.BUDGET_EXHAUSTED_MSG in provider.seen_messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_wall_clock_budget(monkeypatch):
+    monkeypatch.setattr(investigation_loop, "TOOL_BUDGET_S", 0.3)
+
+    async def slow(**kwargs):
+        await asyncio.sleep(0.2)
+        return {"lines": [], "lines_matched": 0, "lines_scanned": 0, "window_minutes": 5}
+    args = {"service": SVC, "window_minutes": 5}
+    # Call 1 takes 0.2s, call 2 hits the remaining-budget timeout, then the loop
+    # stops and the model answers on its finalize turn.
+    provider = FakeToolProvider([[("search_logs", args)], [("search_logs", args)],
+                                 _final(0.8, ids=[])])
+    result, _ = await _run_with_tools(provider, monkeypatch, {"search_logs": slow})
+
+    meta = result["rag_metadata"]
+    assert meta["tool_budget_exhausted"] is True
+    assert meta["tool_calls_used"] == 2
+    assert "timed out" in meta["tool_calls"][1]["summary"]
+    assert result["confidence"] == pytest.approx(0.8)
+    assert result["evidence"] == []
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_keeps_previous_hypothesis_when_no_valid_answer(monkeypatch):
+    provider = FakeToolProvider(["not json", "still not json", "nope"])
+    result, _ = await _run_with_tools(provider, monkeypatch, {}, initial_conf=0.5)
+    # Initial hypothesis (confidence 0.5, IGNORE) stands; nothing invented.
+    assert result["confidence"] == pytest.approx(0.5)
+    assert result["action"] == "IGNORE"
+    assert result["evidence"] == []
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_answer_still_passes_confidence_gate(monkeypatch):
+    """A low-confidence RESTART from the tool loop is downgraded like any LLM answer."""
+    provider = FakeToolProvider([_final(confidence=0.3, action="RESTART",
+                                        root_cause="memory_leak", ids=[])])
+    result, _ = await _run_with_tools(provider, monkeypatch, {})
+    assert result["action"] == "IGNORE"
+    assert "Agent override" in result["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_cannot_reach_write_actions(monkeypatch):
+    """Unknown tools (e.g. a 'restart') are refused; remediation is never invoked."""
+    provider = FakeToolProvider([
+        [("restart_container", {"service": SVC}), ("execute_action", {"action": "RESTART"})],
+        _final(0.9, action="IGNORE", root_cause="unknown", ids=["E1", "E2"]),
+    ])
+    with patch("remediation.execute_action", AsyncMock(
+            side_effect=AssertionError("remediation reached from tool loop"))):
+        result, _ = await _run_with_tools(provider, monkeypatch, {})
+    calls = result["rag_metadata"]["tool_calls"]
+    assert all(not c["ok"] and "unknown tool" in c["summary"] for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_tools_disabled_uses_old_context_path(monkeypatch):
+    monkeypatch.setenv("INVESTIGATION_TOOLS_ENABLED", "false")
+    llm = AsyncMock(side_effect=[_llm_result(0.5), _llm_result(0.9)])
+    with patch("agent.call_llm", llm), \
+         patch("agent.get_llm_provider", side_effect=AssertionError("no tool loop")), \
+         patch.object(ig, "generate_embedding", AsyncMock(return_value=[0.0])), \
+         patch.object(ig, "get_storage", _fake_storage), \
+         patch.object(enrichment, "_docker_client", _fake_docker_client(SAMPLE_LOGS)):
+        result = await ig.run_investigation_graph(ALERT)
+    assert result["rag_metadata"]["tools_enabled"] is False
+    assert "evidence" not in result
+    assert llm.await_count == 2
+
+
+def test_postmortem_renders_investigation_evidence():
+    import postmortem
+    analysis = {
+        "alert_id": "a1", "alertname": "HighErrorRate", "analysis": "x",
+        "root_cause": "bad_deployment", "confidence": 0.9, "action": "ROLLBACK",
+        "reasoning": "r", "rca_method": "rag-investigation", "analyzed_at": "2026-12-04T10:00:00+00:00",
+        "evidence": [{"evidence_id": "E1", "tool": "recent_changes",
+                      "arguments": {"service": SVC}, "summary": "image_changed=True | x"}],
+        "rag_metadata": {"tools_enabled": True, "tool_calls": [{}, {}],
+                         "tool_budget_exhausted": False},
+    }
+    md = postmortem.generate(analysis)
+    assert "## Investigation Evidence" in md
+    assert "1 cited of 2 made" in md
+    assert "image_changed=True \\| x" in md
+
+    analysis["rag_metadata"] = {}
+    assert "Investigation Evidence" not in postmortem.generate(analysis)

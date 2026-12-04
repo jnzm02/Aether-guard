@@ -12,16 +12,20 @@ Environment variables:
   RAG_ENABLED: Enable RAG investigation (default: true)
   RAG_MAX_ITERATIONS: Max refine cycles (default: 2)
   RAG_CONFIDENCE_THRESHOLD: Min confidence to finalize (default: 0.75)
+  INVESTIGATION_TOOLS_ENABLED: Replace gather_more_context → refine_hypothesis
+      with a bounded read-only tool loop (default: false). See investigation_loop.py.
 """
 
 import asyncio
 import logging
 import os
 import re
+import time
 from typing import TypedDict, Literal
 from datetime import datetime, timezone
 
 from langgraph.graph import StateGraph, END
+from opentelemetry import trace
 
 from embedding import generate_embedding
 from incident_storage import get_storage
@@ -33,6 +37,13 @@ log = logging.getLogger("aether-guard.agent.investigation")
 RAG_ENABLED = os.getenv("RAG_ENABLED", "true").lower() == "true"
 RAG_MAX_ITERATIONS = int(os.getenv("RAG_MAX_ITERATIONS", "2"))
 RAG_CONFIDENCE_THRESHOLD = float(os.getenv("RAG_CONFIDENCE_THRESHOLD", "0.75"))
+
+tracer = trace.get_tracer("aether-guard.agent.investigation")
+
+
+def tools_enabled() -> bool:
+    """INVESTIGATION_TOOLS_ENABLED, read at call time so the paths can be compared."""
+    return os.getenv("INVESTIGATION_TOOLS_ENABLED", "false").lower() == "true"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -64,6 +75,14 @@ class GraphState(TypedDict):
     # state, so the final analysis must live under a declared key — returning
     # top-level analysis fields from a node silently drops them.
     final_output: dict
+
+    # Tool loop (INVESTIGATION_TOOLS_ENABLED) — budget spans graph iterations.
+    tool_evidence: list[dict]        # every tool call made (EvidenceRecord.as_dict)
+    cited_evidence_ids: list[str]    # ids the final hypothesis relies on
+    tool_calls_used: int
+    tool_budget_started_at: float | None
+    tool_budget_exhausted: bool
+    llm_usage: dict
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -287,7 +306,9 @@ Provide your analysis in the standard JSON format.
     }
 
 
-def should_gather_more_context(state: GraphState) -> Literal["finalize", "gather_more_context"]:
+def should_gather_more_context(
+    state: GraphState,
+) -> Literal["finalize", "gather_more_context", "investigate_with_tools"]:
     """
     Route to either finalize or gather_more_context based on confidence and iteration count.
 
@@ -310,6 +331,11 @@ def should_gather_more_context(state: GraphState) -> Literal["finalize", "gather
             "Confidence %.2f < threshold %.2f, iteration %d/%d — gathering more context",
             confidence, RAG_CONFIDENCE_THRESHOLD, iteration_count, RAG_MAX_ITERATIONS
         )
+        if tools_enabled():
+            if state.get("tool_budget_exhausted"):
+                log.info("Tool budget already exhausted — finalizing")
+                return "finalize"
+            return "investigate_with_tools"
         return "gather_more_context"
 
 
@@ -424,6 +450,80 @@ Provide your updated analysis in the standard JSON format.
     }
 
 
+async def investigate_with_tools(state: GraphState) -> dict:
+    """
+    Bounded read-only tool loop (replaces gather_more_context → refine_hypothesis
+    when INVESTIGATION_TOOLS_ENABLED=true). Counts as one graph iteration.
+
+    The model may look (logs, metrics, container events, past incidents) but
+    never act; its answer is validated by agent._parse_and_validate like every
+    other LLM path. If it produces no valid answer, the previous hypothesis stands.
+    """
+    import investigation_loop
+    from agent import get_llm_provider
+    from prompt import SYSTEM_PROMPT, build_user_prompt
+
+    hypothesis = state["hypothesis"]
+    similar_context = _format_similar_incidents_for_prompt(state["similar_incidents"])
+    user_prompt = f"""{build_user_prompt(state["alert"])}
+
+## Similar Past Incidents
+{similar_context}
+
+## Current Hypothesis (confidence {state['confidence']:.2f})
+Root Cause: {hypothesis.get("root_cause", "unknown")}
+Reasoning: {hypothesis.get("reasoning", "")}
+Recommended Action: {hypothesis.get("action", "IGNORE")}
+
+Use the read-only tools to confirm or refute this hypothesis, then give your
+final analysis.
+"""
+
+    started = state.get("tool_budget_started_at") or time.monotonic()
+    budget = investigation_loop.LoopBudget(
+        max_calls=investigation_loop.MAX_TOOL_CALLS,
+        seconds=investigation_loop.TOOL_BUDGET_S,
+        started_at=started,
+        calls_used=state.get("tool_calls_used", 0),
+    )
+    prior_evidence = list(state.get("tool_evidence") or [])
+
+    with tracer.start_as_current_span("investigation_tool_loop") as span:
+        outcome = await investigation_loop.run_tool_loop(
+            provider=get_llm_provider(),
+            system=SYSTEM_PROMPT + investigation_loop.TOOL_INSTRUCTIONS,
+            user_prompt=user_prompt,
+            budget=budget,
+            evidence_offset=len(prior_evidence),
+        )
+        span.set_attribute("investigation.tool_calls", len(outcome.records))
+        span.set_attribute("investigation.stop", outcome.stop)
+        span.set_attribute("investigation.budget_exhausted", outcome.budget_exhausted)
+
+    usage = dict(state.get("llm_usage") or {})
+    for k, v in outcome.usage.items():
+        usage[k] = usage.get(k, 0) + v
+
+    update: dict = {
+        "iteration_count": state["iteration_count"] + 1,
+        "tool_evidence": prior_evidence + [r.as_dict() for r in outcome.records],
+        "tool_calls_used": budget.calls_used,
+        "tool_budget_started_at": started,
+        "tool_budget_exhausted": outcome.budget_exhausted or budget.exhausted(),
+        "llm_usage": usage,
+    }
+    if outcome.analysis is not None:
+        update["hypothesis"] = outcome.analysis
+        update["confidence"] = outcome.analysis.get("confidence", 0.0)
+        update["cited_evidence_ids"] = outcome.cited_ids
+    log.info(
+        "Tool investigation round done (stop=%s, tool_calls=%d, confidence %.2f → %.2f)",
+        outcome.stop, len(outcome.records), state["confidence"],
+        update.get("confidence", state["confidence"]),
+    )
+    return update
+
+
 def finalize(state: GraphState) -> dict:
     """
     Produce final output matching existing LLM fallback shape.
@@ -443,18 +543,31 @@ def finalize(state: GraphState) -> dict:
         and state["confidence"] < RAG_CONFIDENCE_THRESHOLD
     )
 
-    return {
-        "final_output": {
-            **hypothesis,  # analysis, root_cause, confidence, action, reasoning, ...
-            "rag_metadata": {
-                "similar_incidents_retrieved": len(state["similar_incidents"]),
-                "citations": citations,
-                "iteration_count": state["iteration_count"],
-                "iteration_cap_reached": iteration_cap_reached,
-                "retrieval_failed": state.get("retrieval_failed", False),
-            },
-        }
+    rag_metadata = {
+        "similar_incidents_retrieved": len(state["similar_incidents"]),
+        "citations": citations,
+        "iteration_count": state["iteration_count"],
+        "iteration_cap_reached": iteration_cap_reached,
+        "retrieval_failed": state.get("retrieval_failed", False),
+        "tools_enabled": tools_enabled(),
     }
+    output = {**hypothesis}  # analysis, root_cause, confidence, action, reasoning, ...
+
+    all_evidence = state.get("tool_evidence") or []
+    if tools_enabled():
+        cited = set(state.get("cited_evidence_ids") or [])
+        # Evidence is built from what the tools actually returned, never from
+        # model text: the model only chooses which of its calls it relied on.
+        output["evidence"] = [e for e in all_evidence if e["evidence_id"] in cited]
+        rag_metadata.update({
+            "tool_calls": all_evidence,
+            "tool_calls_used": state.get("tool_calls_used", 0),
+            "tool_budget_exhausted": state.get("tool_budget_exhausted", False),
+            "llm_usage": state.get("llm_usage") or {},
+        })
+
+    output["rag_metadata"] = rag_metadata
+    return {"final_output": output}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -468,8 +581,11 @@ def _build_investigation_graph() -> StateGraph:
     Flow:
       START → retrieve_similar_incidents → form_hypothesis → [conditional]
         ├─ IF confidence >= threshold → finalize → END
-        └─ IF confidence < threshold AND iterations < cap → gather_more_context
-            → refine_hypothesis → [loop back to conditional]
+        └─ IF confidence < threshold AND iterations < cap:
+             ├─ tools disabled → gather_more_context → refine_hypothesis
+             └─ tools enabled  → investigate_with_tools (bounded read-only loop;
+                                  finalizes early once the tool budget is spent)
+           → [loop back to conditional]
     """
     graph = StateGraph(GraphState)
 
@@ -478,6 +594,7 @@ def _build_investigation_graph() -> StateGraph:
     graph.add_node("form_hypothesis", form_hypothesis)
     graph.add_node("gather_more_context", gather_more_context)
     graph.add_node("refine_hypothesis", refine_hypothesis)
+    graph.add_node("investigate_with_tools", investigate_with_tools)
     graph.add_node("finalize", finalize)
 
     # Add edges
@@ -491,6 +608,7 @@ def _build_investigation_graph() -> StateGraph:
         {
             "finalize": "finalize",
             "gather_more_context": "gather_more_context",
+            "investigate_with_tools": "investigate_with_tools",
         }
     )
 
@@ -502,6 +620,17 @@ def _build_investigation_graph() -> StateGraph:
         {
             "finalize": "finalize",
             "gather_more_context": "gather_more_context",
+            "investigate_with_tools": "investigate_with_tools",
+        }
+    )
+
+    graph.add_conditional_edges(
+        "investigate_with_tools",
+        should_gather_more_context,
+        {
+            "finalize": "finalize",
+            "gather_more_context": "gather_more_context",
+            "investigate_with_tools": "investigate_with_tools",
         }
     )
 
@@ -543,6 +672,12 @@ async def run_investigation_graph(alert: dict) -> dict:
         "iteration_count": 0,
         "retrieval_failed": False,
         "final_output": {},
+        "tool_evidence": [],
+        "cited_evidence_ids": [],
+        "tool_calls_used": 0,
+        "tool_budget_started_at": None,
+        "tool_budget_exhausted": False,
+        "llm_usage": {},
     }
 
     # Run graph
