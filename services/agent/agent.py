@@ -32,7 +32,7 @@ from typing import Any
 import anthropic
 import httpx
 from fastapi import FastAPI, HTTPException, BackgroundTasks
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.responses import Response
 
 from prompt import SYSTEM_PROMPT, build_user_prompt
@@ -302,10 +302,40 @@ async def call_llm(user_prompt: str, attempt: int = 1) -> dict[str, Any]:
     return _parse_and_validate(raw_text)
 
 
-def _parse_and_validate(raw: str) -> dict[str, Any]:
+class LLMAnswer(BaseModel):
     """
-    Parse Claude's response as JSON and validate the required schema fields.
-    Raises ValueError with a descriptive message on any failure.
+    The exact top-level schema of an LLM RCA answer (see prompt.SYSTEM_PROMPT).
+
+    extra="forbid": an unknown key (e.g. a model-invented "verification" or
+    "policy_blocked") is a rejected answer, never data that flows on into the
+    analysis dict, where downstream code might read it. Value checks (action
+    allowlist, root_cause contract, confidence gate) stay in _parse_and_validate.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    # Fields that drive decisions or get string-concatenated are typed;
+    # free-text fields keep their historical loose typing (models sometimes
+    # return recommended_followup as a list, which existing records contain).
+    analysis: Any
+    root_cause: str
+    confidence: Any          # numeric check below (keeps int → float, as before)
+    action: str
+    reasoning: str
+    slo_impact: Any = None
+    recommended_followup: Any = None
+
+
+class ToolLoopAnswer(LLMAnswer):
+    """Tool-loop final answer: the standard schema plus the evidence it relies on."""
+    evidence_ids: list[str | int] = []
+
+
+def _parse_and_validate(raw: str, schema: type[LLMAnswer] = LLMAnswer) -> dict[str, Any]:
+    """
+    Parse an LLM response as JSON and validate it against `schema` (strict:
+    unknown top-level keys are rejected). Raises ValueError with a descriptive
+    message on any failure; callers count that as a validation_error fallback
+    and never act on a rejected answer.
     """
     # Strip markdown fences if present (defensive)
     if "```" in raw:
@@ -320,10 +350,22 @@ def _parse_and_validate(raw: str) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise ValueError(f"Response is not valid JSON: {exc}\n---\n{raw[:500]}") from exc
 
+    if not isinstance(data, dict):
+        raise ValueError(f"Response must be a JSON object, got {type(data).__name__}")
+
     required = ["analysis", "root_cause", "confidence", "action", "reasoning"]
     missing = [k for k in required if k not in data]
     if missing:
         raise ValueError(f"Response missing required fields: {missing}")
+
+    allowed = set(schema.model_fields)
+    unknown = sorted(k for k in data if k not in allowed)
+    if unknown:
+        raise ValueError(f"Response has unknown top-level fields: {unknown}")
+    try:
+        data = schema.model_validate(data).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        raise ValueError(f"Response failed schema validation: {exc}") from exc
 
     if not isinstance(data["confidence"], (int, float)):
         raise ValueError(f"confidence must be numeric, got {type(data['confidence'])}")

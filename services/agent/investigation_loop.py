@@ -186,10 +186,10 @@ async def _execute_calls(
 
 def _parse_final(text: str, to_path: str) -> tuple[dict[str, Any] | None, list[str]]:
     """Validate the final answer with the agent's standard validator (strict schema)."""
-    from agent import _parse_and_validate
+    from agent import ToolLoopAnswer, _parse_and_validate
 
     try:
-        data = _parse_and_validate(text)
+        data = _parse_and_validate(text, schema=ToolLoopAnswer)
     except ValueError as exc:
         fallbacks.record_fallback("tool_loop", to_path, exc, reason="validation_error",
                                   detail="final answer rejected")
