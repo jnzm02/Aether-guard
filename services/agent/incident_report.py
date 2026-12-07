@@ -41,7 +41,7 @@ class IncidentReport:
 
     # RCA
     trigger: str              # alertname (e.g., "SLOErrorBudgetBurnCritical")
-    matched_pattern: str      # "rule:oom_kill" | "llm_fallback" | "fallback_error"
+    matched_pattern: str      # "rule:oom_kill" | "llm_fallback" | "rag_investigation" | … (KNOWN_RCA_METHODS)
     confidence: float         # 0.0-1.0
     root_cause: str           # Human-readable root cause description
     reasoning: str            # Agent's reasoning / evidence
@@ -92,6 +92,19 @@ class IncidentReport:
         return asdict(self)
 
 
+# rca_method (set by agent.analyze_alert) → matched_pattern, the label trust
+# metrics (incidents_total / overrides_total) aggregate on. "rule-based" is
+# special-cased to rule:<name>. Anything missing here lands in
+# "unknown:<method>", which splits the trust metrics — add new paths here.
+KNOWN_RCA_METHODS: dict[str, str] = {
+    "llm-assisted": "llm_fallback",
+    "fallback-error": "fallback_error",
+    "rag-investigation": "rag_investigation",
+    "rag-investigation-tools": "rag_investigation_tools",
+    "self-alert-skipped": "self_alert_skipped",
+}
+
+
 def build_report(analysis: dict[str, Any]) -> IncidentReport:
     """
     Build a structured IncidentReport from the raw analysis dict produced by agent.py.
@@ -115,10 +128,8 @@ def build_report(analysis: dict[str, Any]) -> IncidentReport:
     if rca_method == "rule-based":
         rule_name = analysis.get("rule_name", "unknown_rule")
         matched_pattern = f"rule:{rule_name}"
-    elif rca_method == "llm-assisted":
-        matched_pattern = "llm_fallback"
-    elif rca_method == "fallback-error":
-        matched_pattern = "fallback_error"
+    elif rca_method in KNOWN_RCA_METHODS:
+        matched_pattern = KNOWN_RCA_METHODS[rca_method]
     else:
         matched_pattern = f"unknown:{rca_method}"
 
