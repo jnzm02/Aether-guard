@@ -54,6 +54,14 @@ tool_call_duration_seconds = Histogram(
     buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
 )
 
+# Degraded investigation paths (fallbacks.record_fallback). Labels are fixed
+# path names + a reason class; exception text never becomes a label.
+investigation_fallback_total = Counter(
+    "aether_guard_investigation_fallback_total",
+    "Times the investigation path degraded to a weaker path",
+    labelnames=["from_path", "to_path", "reason"],
+)
+
 # ── Metric Population Functions ───────────────────────────────────────────────
 
 def record_incident(matched_pattern: str, outcome: str) -> None:

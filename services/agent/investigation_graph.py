@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from langgraph.graph import StateGraph, END
 from opentelemetry import trace
 
+import fallbacks
 from embedding import generate_embedding
 from incident_storage import get_storage
 import enrichment
@@ -199,7 +200,7 @@ async def _gather_extended_logs() -> str | None:
             enrichment.TARGET_CONTAINER, EXTENDED_LOG_MINUTES, EXTENDED_LOG_TAIL
         )
     except enrichment.SOURCE_IO_ERRORS as exc:
-        log.warning("Extended logs unavailable: %s", exc)
+        fallbacks.record_fallback("extended_logs", "none", exc)
         return None
     return "\n".join(lines) if lines else None
 
@@ -215,7 +216,7 @@ async def _gather_extended_metrics() -> dict | None:
     try:
         snapshot = await enrichment.fetch_prometheus_snapshot()
     except enrichment.SOURCE_IO_ERRORS as exc:
-        log.warning("Extended metrics unavailable: %s", exc)
+        fallbacks.record_fallback("extended_metrics", "none", exc)
         return None
     values = {k: v for k, v in snapshot.items() if v is not None}
     return values or None
@@ -271,7 +272,8 @@ async def retrieve_similar_incidents(state: GraphState) -> dict:
         return {"similar_incidents": similar, "retrieval_failed": False}
 
     except Exception as exc:
-        log.warning("Similarity search failed: %s — continuing without retrieved context", exc)
+        # Graph keeps going without precedent context; the degradation is counted.
+        fallbacks.record_fallback("rag_retrieval", "no_similar_incidents", exc)
         return {"similar_incidents": [], "retrieval_failed": True}
 
 
@@ -567,6 +569,12 @@ def finalize(state: GraphState) -> dict:
         "iteration_cap_reached": iteration_cap_reached,
         "retrieval_failed": state.get("retrieval_failed", False),
         "tools_enabled": tools_enabled(),
+        # Which path produced the answer: the tool loop only counts if it ran.
+        "investigation_path": (
+            "rag-investigation-tools"
+            if state.get("tool_budget_started_at") is not None
+            else "rag-investigation"
+        ),
     }
     output = {**hypothesis}  # analysis, root_cause, confidence, action, reasoning, ...
 

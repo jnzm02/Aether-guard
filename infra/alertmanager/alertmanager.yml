@@ -22,6 +22,15 @@ route:
   repeat_interval: 1h    # don't re-notify more than once per hour by default
 
   routes:
+    # Alerts about the agent itself must never reach the agent (it would run
+    # RCA on its own failure and might pick an action against the monitored
+    # service). They stop here, visible in the Alertmanager / Prometheus UI.
+    # Point "aether-guard-humans" at Slack/PagerDuty/email when one exists.
+    - matchers:
+        - component="aether-guard-agent"
+      receiver: "aether-guard-humans"
+      continue: false
+
     # Critical alerts: page fast, re-page often.
     - matchers:
         - severity="critical"
@@ -38,6 +47,10 @@ route:
 
 # ── Receivers ─────────────────────────────────────────────────────────────────
 receivers:
+  # Human-only receiver for agent self-monitoring. Intentionally no webhook to
+  # the listener/agent. No notifier is configured in this repo yet.
+  - name: "aether-guard-humans"
+
   - name: "aether-guard-listener"
     webhook_configs:
       - url: "http://listener:8081/webhook"

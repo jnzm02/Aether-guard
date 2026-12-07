@@ -50,7 +50,10 @@ try:
     log.info("Docker socket connected — log fetching enabled")
 except Exception as exc:
     _docker_client = None
-    log.warning("Docker socket unavailable (%s) — log lines will be empty", exc)
+    # Imported lazily-safe: fallbacks → metrics has no dependency on this module.
+    import fallbacks
+    fallbacks.record_fallback("docker_client", "unavailable", exc,
+                              detail="container log reads will return placeholders")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Prometheus golden-signal metrics
@@ -115,6 +118,8 @@ async def fetch_prometheus_snapshot() -> dict[str, Any]:
         Example: {"error_ratio_5m": 0.03, "latency_p99_5m_seconds": 0.25, ...}
     """
     snapshot: dict[str, Any] = {}
+    failed: list[str] = []
+    first_exc: BaseException | None = None
     async with httpx.AsyncClient(timeout=5.0) as client:
         for label, expr in _KEY_METRICS:
             try:
@@ -126,8 +131,15 @@ async def fetch_prometheus_snapshot() -> dict[str, Any]:
                 result = resp.json().get("data", {}).get("result", [])
                 snapshot[label] = float(result[0]["value"][1]) if result else None
             except Exception as exc:
-                log.warning("Prometheus query failed [%s]: %s", label, exc)
+                failed.append(label)
+                first_exc = first_exc or exc
                 snapshot[label] = None
+    if failed:
+        # One count per snapshot (not per query) keeps the signal readable.
+        import fallbacks
+        fallbacks.record_fallback(
+            "prometheus_snapshot", "null_metrics", first_exc,
+            detail=f"{len(failed)}/{len(_KEY_METRICS)} queries failed: {', '.join(failed)}")
     return snapshot
 
 
@@ -143,16 +155,23 @@ def fetch_container_logs(container_name: str, tail: int = 100) -> list[str]:
         List of log line strings with timestamps.
         Returns error message strings if Docker unavailable or container not found.
     """
+    import fallbacks
+
     if _docker_client is None:
+        fallbacks.record_fallback("container_logs", "placeholder_lines", reason="io_error",
+                                  detail="Docker socket unavailable")
         return ["[Docker socket unavailable — log fetching disabled]"]
     try:
         container = _docker_client.containers.get(container_name)
         raw: bytes = container.logs(tail=tail, timestamps=True)
         return raw.decode("utf-8", errors="replace").splitlines()
-    except docker.errors.NotFound:
+    except docker.errors.NotFound as exc:
+        fallbacks.record_fallback("container_logs", "placeholder_lines", exc,
+                                  detail=f"container {container_name!r} not found")
         return [f"[container '{container_name}' not found]"]
     except Exception as exc:
-        log.warning("Log fetch failed for container '%s': %s", container_name, exc)
+        fallbacks.record_fallback("container_logs", "placeholder_lines", exc,
+                                  detail=f"container {container_name!r}")
         return [f"[log fetch error: {exc}]"]
 
 

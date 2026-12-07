@@ -40,6 +40,7 @@ import httpx
 from opentelemetry import trace
 
 import enrichment
+import fallbacks
 import metrics as agent_metrics
 from metric_profiles import metric_expr
 
@@ -563,7 +564,9 @@ async def run_tool(
         except enrichment.SOURCE_IO_ERRORS as exc:
             outcome, result = "io_error", {"error": f"{type(exc).__name__}: {exc}"}
         except Exception as exc:
-            log.error("Investigation tool %s raised an unexpected error", name, exc_info=True)
+            # A bug in a tool, not an outage: loud, counted, but the loop continues.
+            fallbacks.record_fallback("investigation_tool", "error_result", exc, reason="other",
+                                      detail=f"tool {name} raised unexpectedly")
             outcome, result = "internal_error", {"error": f"internal tool error: {type(exc).__name__}"}
 
         result = _cap_output(_redact_obj(result), max_output_bytes)

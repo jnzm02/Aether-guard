@@ -29,6 +29,15 @@ route:
   repeat_interval: 5m    # Re-send alerts if still firing after 5 minutes
 
   routes:
+    # Alerts about the agent itself must never reach the agent (it would run
+    # RCA on its own failure and might pick an action against the monitored
+    # service). They stop here, visible in the Alertmanager / Prometheus UI.
+    # Point "aether-guard-humans" at Slack/PagerDuty/email when one exists.
+    - matchers:
+        - component="aether-guard-agent"
+      receiver: "aether-guard-humans"
+      continue: false
+
     # Critical alerts: minimal wait, frequent repeats for page-worthy issues
     - matchers:
         - severity="critical"
@@ -45,6 +54,9 @@ route:
 
 # ── Receivers ─────────────────────────────────────────────────────────────────
 receivers:
+  # Human-only receiver for agent self-monitoring (never the agent webhook).
+  - name: "aether-guard-humans"
+
   # Priority 3: Direct webhook to agent (zero-latency incident response)
   - name: "aether-guard-agent"
     webhook_configs:

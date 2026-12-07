@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import fallbacks
 import investigation_tools
 from llm_provider import LLMProvider, ToolResult, ToolTurn
 
@@ -183,14 +184,15 @@ async def _execute_calls(
     return results
 
 
-def _parse_final(text: str) -> tuple[dict[str, Any] | None, list[str]]:
-    """Validate the final answer with the agent's standard validator."""
+def _parse_final(text: str, to_path: str) -> tuple[dict[str, Any] | None, list[str]]:
+    """Validate the final answer with the agent's standard validator (strict schema)."""
     from agent import _parse_and_validate
 
     try:
         data = _parse_and_validate(text)
     except ValueError as exc:
-        log.warning("Tool-loop final answer invalid: %s", exc)
+        fallbacks.record_fallback("tool_loop", to_path, exc, reason="validation_error",
+                                  detail="final answer rejected")
         return None, []
     ids = data.pop("evidence_ids", []) or []
     cited = [str(i) for i in ids if isinstance(i, (str, int))] if isinstance(ids, list) else []
@@ -234,8 +236,9 @@ async def run_tool_loop(
             break
         try:
             turn = await _turn(timeout=max(1.0, budget.remaining_s()))
-        except asyncio.TimeoutError:
-            log.warning("Tool loop: model turn exceeded the remaining budget")
+        except asyncio.TimeoutError as exc:
+            fallbacks.record_fallback("tool_loop", "finalize_early", exc,
+                                      detail="model turn exceeded the remaining budget")
             budget_hit = True
             # The timed-out turn was never appended, so the history is consistent.
             break
@@ -245,7 +248,7 @@ async def run_tool_loop(
                 await _execute_calls(turn, budget, records, evidence_offset)))
             continue
 
-        analysis, cited = _parse_final(turn.text)
+        analysis, cited = _parse_final(turn.text, to_path="retry")
         if analysis is not None:
             return LoopOutcome(analysis, records, cited, False, "final", usage)
         # One correction attempt, still inside the same budget.
@@ -259,13 +262,15 @@ async def run_tool_loop(
     messages.append(provider.user_message(BUDGET_EXHAUSTED_MSG))
     try:
         turn = await _turn(timeout=FINALIZE_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        log.warning("Tool loop: finalize turn timed out — keeping previous hypothesis")
+    except asyncio.TimeoutError as exc:
+        fallbacks.record_fallback("tool_loop", "previous_hypothesis", exc,
+                                  detail="finalize turn timed out")
         return LoopOutcome(None, records, [], budget_hit, "no_answer", usage)
 
     if turn.tool_calls:
-        log.warning("Tool loop: model kept calling tools after budget exhaustion")
+        fallbacks.record_fallback("tool_loop", "previous_hypothesis", reason="validation_error",
+                                  detail="model kept calling tools after budget exhaustion")
         return LoopOutcome(None, records, [], budget_hit, "no_answer", usage)
-    analysis, cited = _parse_final(turn.text)
+    analysis, cited = _parse_final(turn.text, to_path="previous_hypothesis")
     return LoopOutcome(analysis, records, cited, budget_hit,
                        "budget" if analysis is not None else "invalid_answer", usage)

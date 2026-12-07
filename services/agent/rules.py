@@ -40,6 +40,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import fallbacks
 from metric_profiles import metric_expr as profile_expr
 from policy import RootCauseCategory
 
@@ -390,7 +391,7 @@ class RuleEngine:
             )
 
         except Exception as exc:
-            log.warning("Trend analysis failed for memory leak detection, falling back to static threshold: %s", exc)
+            fallbacks.record_fallback("memory_leak_trend", "static_threshold", exc)
 
             # FALLBACK: Static threshold logic (lower confidence)
             signals = [
@@ -522,7 +523,7 @@ class RuleEngine:
                     )
 
                 except Exception as exc:
-                    log.warning("Trend analysis failed for CPU efficiency detection, falling back to static threshold: %s", exc)
+                    fallbacks.record_fallback("cpu_efficiency_trend", "static_threshold", exc)
 
                     # FALLBACK: Static threshold logic (lower confidence)
                     return RuleMatch(
@@ -866,7 +867,7 @@ class RuleEngine:
                 return None
 
         except Exception as exc:
-            log.warning("Trend analysis failed for goroutine leak detection, falling back to static threshold: %s", exc)
+            fallbacks.record_fallback("goroutine_leak_trend", "static_threshold", exc)
 
             # FALLBACK: Static threshold only (lower confidence)
             signals = [
@@ -913,7 +914,7 @@ class RuleEngine:
                     f"Heap memory also rising: {heap_mb_per_min:.1f} MB/min (confirms leak)"
                 )
         except Exception as exc:
-            log.debug("Heap trend analysis failed: %s", exc)
+            fallbacks.record_fallback("heap_trend_booster", "skipped", exc)
 
         # Confidence booster 2: Log warnings about goroutine/channel issues
         goroutine_log_patterns = [

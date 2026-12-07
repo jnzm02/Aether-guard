@@ -36,6 +36,17 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:9090"]
 
+  # The agent itself: exposes trust metrics, tool-call metrics and
+  # aether_guard_investigation_fallback_total (alert: AetherGuardInvestigationFallback).
+  - job_name: "aether-guard-agent"
+    metrics_path: "/metrics"
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["agent:8082"]
+        labels:
+          service: "aether-guard-agent"
+          team:    "aether-guard"
+
   # Primary target: the intentionally-broken Go microservice.
   - job_name: "target-service"
     metrics_path: "/metrics"

@@ -14,7 +14,7 @@ Public API:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from typing import Any
 
@@ -59,7 +59,7 @@ class IncidentReport:
     outcome: str  # auto_resolved | rolled_back | escalated_low_confidence | escalated_verification_failed | ignored
 
     # Metadata
-    rca_method: str           # "rule-based" | "llm-assisted" | "fallback-error"
+    rca_method: str           # path that produced the answer, see KNOWN_RCA_METHODS
     policy_blocked: bool
     approval_required: bool
     severity: str             # "critical" | "warning" | "info"
@@ -76,6 +76,16 @@ class IncidentReport:
                                         # This is an unstructured string, NOT a foreign key.
                                         # Convention: "source:identifier" to track origin without
                                         # coupling to any specific user table or auth system.
+
+    # Every degraded path hit while producing this analysis
+    # ([{from_path, to_path, reason, error_type}], from fallbacks.record_fallback).
+    # Not a DB column: derived from full_analysis so every load path has it.
+    investigation_fallbacks: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.investigation_fallbacks and isinstance(self.full_analysis, dict):
+            self.investigation_fallbacks = list(
+                self.full_analysis.get("investigation_fallbacks") or [])
 
     def as_dict(self) -> dict[str, Any]:
         """Convert to dict for JSON serialization (Redis, Postgres)."""
@@ -285,6 +295,14 @@ def render_summary_table(report: IncidentReport) -> str:
     }
     outcome_display = f"{outcome_emoji.get(report.outcome, '❓')} {report.outcome.replace('_', ' ').title()}"
 
+    if report.investigation_fallbacks:
+        fallback_str = "⚠️ " + "; ".join(
+            f"{f.get('from_path')} → {f.get('to_path')} ({f.get('reason')})"
+            for f in report.investigation_fallbacks
+        )
+    else:
+        fallback_str = "none"
+
     return f"""\
 ## Incident Summary
 
@@ -295,6 +313,8 @@ def render_summary_table(report: IncidentReport) -> str:
 | **Duration** | {duration_str} |
 | **Trigger** | `{report.trigger}` |
 | **Pattern Matched** | `{report.matched_pattern}` |
+| **Investigation Path** | `{report.rca_method}` |
+| **Fallbacks** | {fallback_str} |
 | **Confidence** | {confidence_pct} |
 | **Action Taken** | **{report.action_taken}** |
 | **Outcome** | {outcome_display} |
