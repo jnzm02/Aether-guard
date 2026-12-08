@@ -97,8 +97,11 @@ spec:
 # ─────────────────────────────────────────────────────────────────────────────
 # HPA — scale target-service from 2 to 10 pods based on CPU load.
 #
-# In production you would add a custom metric (e.g., request rate or p99
-# latency from Prometheus Adapter) as a secondary scaling signal.
+# Deliberately NOT scaling on memory: memory that only grows is a leak, and
+# scaling on it adds pods that each leak, hiding the incident and multiplying
+# cost. Leaks are Aether-Guard's job (MEMORY_LEAK → RESTART; policy forbids
+# SCALE for memory_leak). For load, a request-rate or latency signal (e.g. a
+# KEDA Prometheus trigger) is a better secondary signal than memory.
 # ─────────────────────────────────────────────────────────────────────────────
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -121,12 +124,6 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
-    - type: Resource
-      resource:
-        name: memory
-        target:
-          type: Utilization
-          averageUtilization: 80
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 60
