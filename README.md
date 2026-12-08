@@ -32,9 +32,9 @@
 
 | Feature | V1 | V2 |
 |---------|----|----|
-| **RCA Method** | 100% LLM (2-5s, $0.01/incident) | **60% Rules** (<50ms, free) + 40% LLM |
+| **RCA Method** | 100% LLM (2-5s, $0.01/incident) | **Rules first** (<50ms, free), LLM for the rest (target: 60/40) |
 | **Safety Layers** | 1 (confidence threshold) | **6 layers** (rules→policy→approval→verify→rollback) |
-| **Cost** | $6/month (1000 incidents) | **$2.40/month** (60% reduction) |
+| **Cost** | $6/month (1000 incidents) | **$2.40/month** (estimate, assumes 60% rules) |
 | **Reliability** | Fails if Claude API down | **Works offline** (rules layer) |
 | **Observability** | Basic logging | **Full telemetry** (rca_method tracking) |
 | **Multi-Agent** | In-memory state | **Redis-backed** (distributed safe) |
@@ -855,7 +855,14 @@ Each runbook: thresholds → mitigation commands → PromQL investigation → es
 
 ---
 
-## Performance Benchmarks (V2)
+## Design Targets (V2)
+
+> These figures are **design targets and estimates, not measurements**. No
+> recorded-incident dataset or eval in this repo backs them yet. The rule-match
+> share in particular depends on your alert mix: in a deployment where rules rarely
+> fire, most incidents go to the LLM and cost scales accordingly. Measure with the
+> `aether_guard_incidents_total{matched_pattern}` (rule:* vs LLM paths) and
+> `aether_guard_investigation_fallback_total` before relying on them.
 
 | Metric | V1 (Python + LLM) | V2 (Hybrid) | Improvement |
 |--------|------------------|-------------|-------------|
