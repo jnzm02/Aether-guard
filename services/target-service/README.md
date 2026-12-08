@@ -441,6 +441,6 @@ Part of the Aether-Guard project. See repository root for license details.
 ## See Also
 
 - [Aether-Guard Main README](../../README.md) - Full system architecture
-- [Phase A Validation](../../PHASE_A4_COMPLETE_VALIDATION.md) - Pattern testing results
-- [Phase B Verification](../../PHASE_B_COMPLETE_VERIFICATION.md) - Metrics verification
+- [Phase A Validation](../../docs/history/PHASE_A4_COMPLETE_VALIDATION.md) - Pattern testing results
+- [Phase B Verification](../../docs/history/PHASE_B_COMPLETE_VERIFICATION.md) - Metrics verification
 - [CLAUDE.md](../../CLAUDE.md) - AI assistant guidance for this codebase

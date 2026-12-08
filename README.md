@@ -28,7 +28,7 @@
 - **100% Backward Compatible**: All existing endpoints, metrics, and log patterns preserved
 - **Automated Validation**: Docker Compose test stack + validation script for continuous verification
 
-**Documentation**: See [PHASE_A4_COMPLETE_VALIDATION.md](PHASE_A4_COMPLETE_VALIDATION.md) for full test results
+**Documentation**: See [docs/history/PHASE_A4_COMPLETE_VALIDATION.md](docs/history/PHASE_A4_COMPLETE_VALIDATION.md) for full test results
 
 | Feature | V1 | V2 |
 |---------|----|----|
@@ -281,6 +281,7 @@ aether-guard/
 ├── docs/
 │   ├── ARCHITECTURE_V2.md       # 📖 V2 design decisions & architecture
 │   ├── TRANSFORMATION_PLAN.md   # 📋 V1→V2 migration roadmap
+│   ├── history/                 # Phase A/B progress reports (archived)
 │   └── runbooks/                # SRE runbooks for all 5 alert types
 │       ├── high-error-rate.md
 │       ├── high-latency.md
