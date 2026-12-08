@@ -614,6 +614,11 @@ Plus:
 > calls remediation needs over mounting `/var/run/docker.sock` directly. For the same
 > reason, the agent-side `search_logs` and `recent_changes` investigation tools return
 > errors unless the agent gets (read-only) Docker access.
+>
+> **SCALE is never executed by the agent**, with or without Docker access. The remediation
+> engine reports it as `failed` (not supported) and the incident is escalated. Replica
+> counts belong to the platform autoscaler (the HPA in `k8s/`, or KEDA). The HPA scales
+> on CPU only, never memory: scaling on memory turns a leak into more leaking pods.
 - **Blast radius limits** — LOW=1 pod, MEDIUM=3 pods, HIGH=5 pods, CRITICAL=unlimited
 
 ### Investigation tools and fallback visibility

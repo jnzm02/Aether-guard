@@ -6,8 +6,10 @@ Maps the AI Agent's action codes to concrete Docker operations.
 Action → Implementation:
   RESTART  → docker SDK: container.restart(timeout=30)
              Service recovers with fresh memory / cleared state.
-  SCALE    → docker SDK: run an additional replica (or log intent for k8s)
-             Addresses load-driven latency spikes.
+  SCALE    → NOT SUPPORTED here: returns outcome="failed", touches nothing.
+             Docker Compose has no safe scale-out for a single named container,
+             and in Kubernetes the replica count belongs to the autoscaler
+             (HPA/KEDA). Policy may still choose SCALE; it is then escalated.
   ROLLBACK → docker SDK: stop container → swap image tag → restart
              Addresses regressions introduced by a bad deploy.
   IGNORE   → no-op; audit entry written, no container touched.
@@ -42,6 +44,9 @@ THRESHOLDS = {
     "ROLLBACK": float(os.getenv("ROLLBACK_CONFIDENCE_MIN", "0.85")),
     "IGNORE":   0.0,
 }
+
+# Actions the policy may choose but this engine cannot carry out (see _scale).
+UNSUPPORTED_ACTIONS = frozenset({"SCALE"})
 
 # ── Cooldown tracker (prevents remediation storms) ─────────────────────────────
 COOLDOWN_SECONDS = int(os.getenv("REMEDIATION_COOLDOWN_S", "300"))   # 5 min
@@ -200,10 +205,13 @@ def execute_action(action: str, analysis: dict) -> RemediationResult:
     # ── Gate 3: dry-run ──────────────────────────────────────────────────────
     if DRY_RUN:
         log.info("DRY_RUN: would execute %s on container %s", action, container)
+        reason = f"DRY_RUN=true — {action} would have been executed on {container!r}."
+        if action in UNSUPPORTED_ACTIONS:
+            reason = (f"DRY_RUN=true — {action} requested for {container!r}, but it is "
+                      "not supported by this engine and would fail (no replicas added).")
         return RemediationResult(
             action=action, executed=False, outcome="dry_run",
-            reason=f"DRY_RUN=true — {action} would have been executed on {container!r}.",
-            container=container,
+            reason=reason, container=container,
         )
 
     # ── Dispatch ─────────────────────────────────────────────────────────────
@@ -265,45 +273,25 @@ def _restart(container_name: str, analysis: dict) -> RemediationResult:
 
 def _scale(container_name: str, analysis: dict) -> RemediationResult:
     """
-    Scale-out: run an additional replica of the target service.
-    In a real k8s environment this would patch the Deployment replicas field.
-    Here we start a second container from the same image.
+    SCALE is not executable by this engine; report that honestly.
+
+    The previous implementation started a second container inside the original's
+    network namespace with the same PORT. It could not bind, exited, and the
+    action was still reported as a success, so verification credited a scale-out
+    that never happened. In Kubernetes, patching replicas would be reverted by the
+    HPA anyway: scaling belongs to the autoscaler, not to the agent.
     """
-    if _client is None:
-        return RemediationResult(
-            action="SCALE", executed=False, outcome="failed",
-            reason="Docker client unavailable.",
-            container=container_name,
-        )
-    try:
-        original = _client.containers.get(container_name)
-        image    = original.image.tags[0] if original.image.tags else original.image.id
-        replica_name = f"{container_name}-scale-{int(time.time())}"
-
-        # Expose on a random port to avoid bind conflicts.
-        _client.containers.run(
-            image,
-            name=replica_name,
-            detach=True,
-            environment={"PORT": "8080"},
-            network_mode=f"container:{container_name}",
-            labels={"com.aether-guard.scaled-replica": "true"},
-        )
-
-        log.info("Scaled-out: new replica %r started from image %s", replica_name, image)
-        return RemediationResult(
-            action="SCALE", executed=True, outcome="success",
-            reason=f"Replica {replica_name!r} started to absorb load.",
-            container=container_name,
-            details={"replica_name": replica_name, "image": image},
-        )
-    except Exception as exc:
-        log.error("SCALE failed: %s", exc)
-        return RemediationResult(
-            action="SCALE", executed=False, outcome="failed",
-            reason=f"Docker scale failed: {exc}",
-            container=container_name,
-        )
+    return RemediationResult(
+        action="SCALE", executed=False, outcome="failed",
+        reason=(
+            f"SCALE is not supported for {container_name!r}: this remediation engine "
+            "cannot add replicas (Docker Compose has no safe scale-out for a named "
+            "container; in Kubernetes the HPA/KEDA autoscaler owns the replica count). "
+            "Escalate to a human or adjust the autoscaler."
+        ),
+        container=container_name,
+        details={"unsupported": True},
+    )
 
 
 def _rollback(container_name: str, analysis: dict) -> RemediationResult:
