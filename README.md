@@ -10,7 +10,7 @@
 ![LLM](https://img.shields.io/badge/LLM-Claude_|_OpenAI-8A2BE2)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker)
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-Ready-326CE5?logo=kubernetes)
-![Tests](https://img.shields.io/badge/Tests-280_Passing-brightgreen)
+![Tests](https://img.shields.io/badge/Python_tests-473_passing-brightgreen)
 
 ---
 
@@ -28,21 +28,21 @@
 - **100% Backward Compatible**: All existing endpoints, metrics, and log patterns preserved
 - **Automated Validation**: Docker Compose test stack + validation script for continuous verification
 
-**Documentation**: See [PHASE_A4_COMPLETE_VALIDATION.md](PHASE_A4_COMPLETE_VALIDATION.md) for full test results
+**Documentation**: See [docs/history/PHASE_A4_COMPLETE_VALIDATION.md](docs/history/PHASE_A4_COMPLETE_VALIDATION.md) for full test results
 
 | Feature | V1 | V2 |
 |---------|----|----|
-| **RCA Method** | 100% LLM (2-5s, $0.01/incident) | **60% Rules** (<50ms, free) + 40% LLM |
+| **RCA Method** | 100% LLM (2-5s, $0.01/incident) | **Rules first** (<50ms, free), LLM for the rest (target: 60/40) |
 | **Safety Layers** | 1 (confidence threshold) | **6 layers** (rules→policy→approval→verify→rollback) |
-| **Cost** | $6/month (1000 incidents) | **$2.40/month** (60% reduction) |
+| **Cost** | $6/month (1000 incidents) | **$2.40/month** (estimate, assumes 60% rules) |
 | **Reliability** | Fails if Claude API down | **Works offline** (rules layer) |
 | **Observability** | Basic logging | **Full telemetry** (rca_method tracking) |
 | **Multi-Agent** | In-memory state | **Redis-backed** (distributed safe) |
-| **Tests** | 81 tests | **280 tests** (100% passing) |
+| **Tests** | 81 tests | **473 Python tests** (agent 452 + listener 21) + Go |
 | **Verification** | None | **Auto-rollback** if metrics don't improve |
 | **Incident Storage** | None | **Postgres + Redis** (queryable analytics) |
 | **Trust Metrics** | None | **Override tracking** (human feedback loop) |
-| **RAG Investigation** | None | **Similarity search** (learn from past incidents) |
+| **RAG Investigation** | None | **Similarity search + optional read-only tools** (flag, default off) |
 | **Validation Data** | Synthetic chaos only | **Real traffic** (GitHub Events API) |
 
 ---
@@ -67,8 +67,9 @@
 │  │ Layer 2: RAG-AUGMENTED LLM (2-5s, 40% of incidents)     │             │
 │  │ • pgvector similarity search (retrieve 5 similar cases) │             │
 │  │ • Multi-step investigation graph (LangGraph)            │             │
-│  │ • Claude Sonnet 4.5 for ambiguous cases                 │             │
-│  │ • Structured JSON output with citations                 │             │
+│  │ • Claude or OpenAI (LLM_PROVIDER) for ambiguous cases   │             │
+│  │ • Optional read-only tools (INVESTIGATION_TOOLS_ENABLED)│             │
+│  │ • Strict JSON schema; evidence cited by tool-call id    │             │
 │  └──────────────────┬───────────────────────────────────────┘             │
 │                     ↓                                                     │
 │  ┌──────────────────────────────────────────────────────────┐             │
@@ -183,7 +184,11 @@ Metric breach → Prometheus rule fires (15s eval) →
       Agent polls (10s) →
         ┌─ Rule Engine attempts match (30-50ms)
         │    ├─ High confidence (≥0.85)? → Use rule action ✅
-        │    └─ No match/Low confidence? → Claude API (2-5s) ✅
+        │    └─ No match/Low confidence? → RAG investigation graph (LLM)
+        │         ├─ optional: bounded read-only tool loop (≤6 calls / 30s)
+        │         └─ graph fails? → single-call LLM → safe IGNORE
+        │            (every degradation counted in
+        │             aether_guard_investigation_fallback_total)
         ↓
         Policy Engine checks (blocks forbidden actions) →
           High-risk? → Slack approval gate (5 min timeout) →
@@ -211,7 +216,7 @@ aether-guard/
 │   ├── listener/                # Python alert enrichment service
 │   │   ├── listener.py          # FastAPI webhook + Prometheus + Docker log fetch
 │   │   ├── alert_summary.py    # Daily Telegram summaries
-│   │   └── tests/               # 14 pytest unit tests
+│   │   └── tests/               # 21 pytest unit tests
 │   ├── event-tracker/          # Priority 9: Real-traffic validation (Go)
 │   │   ├── cmd/server/main.go  # HTTP server + background poller
 │   │   ├── internal/
@@ -241,23 +246,17 @@ aether-guard/
 │       │ ── Priority 8: RAG-Augmented Investigation ────────
 │       ├── embedding.py         # 🧠 Voyage AI embedding generation
 │       ├── investigation_graph.py # 🔄 Multi-step RAG graph (LangGraph)
+│       ├── investigation_tools.py # 🔎 Read-only tools: search_logs, query_metric,
+│       │                          #    recent_changes, similar_incidents
+│       ├── investigation_loop.py  # ⏱️ Bounded tool loop (call/time budget, evidence)
 │       │
-│       └── tests/               # 🧪 239 pytest unit tests (100% passing)
-│           ├── test_postmortem.py       # 45 tests (post-mortem generation)
-│           ├── test_policy.py           # 36 tests (policy matrix, time gates)
-│           ├── test_rules.py            # 33 tests (all 7 rule patterns)
-│           ├── test_verification.py     # 23 tests (metric validation, rollback)
-│           ├── test_parse_validate.py   # 21 tests (alert parsing, validation)
-│           ├── test_remediation.py      # 13 tests (cooldown, Redis fallback)
-│           ├── test_incident_report.py  # 11 tests (Priority 2: outcome taxonomy)
-│           ├── test_trend_based_patterns.py # 11 tests (trend analysis)
-│           ├── test_webhook.py          # 10 tests (listener integration)
-│           ├── test_goroutine_leak.py   # 9 tests (Priority 3: leak detection)
-│           ├── test_embedding.py        # 9 tests (Priority 8: RAG + pgvector)
-│           ├── test_override.py         # 8 tests (Priority 2: human overrides)
-│           ├── test_tracing.py          # 7 tests (OpenTelemetry tracing)
-│           ├── test_benchmark_tracing.py # 2 tests (tracing benchmarks)
-│           └── test_benchmark_real_tempo.py # 1 test (Tempo integration)
+│       │ ── Cross-cutting ─────────────────────────────────
+│       ├── llm_provider.py      # Anthropic / OpenAI abstraction (incl. tool use)
+│       ├── fallbacks.py         # Records every degraded path (counter + ERROR log)
+│       ├── metric_profiles.py   # Runtime metric profiles (Go, JVM)
+│       ├── tracing.py           # OpenTelemetry setup
+│       │
+│       └── tests/               # 🧪 453 pytest tests (452 pass, 1 skipped)
 │
 ├── infra/
 │   ├── docker-compose.yml       # Full 7-service stack (+ Redis)
@@ -282,6 +281,7 @@ aether-guard/
 ├── docs/
 │   ├── ARCHITECTURE_V2.md       # 📖 V2 design decisions & architecture
 │   ├── TRANSFORMATION_PLAN.md   # 📋 V1→V2 migration roadmap
+│   ├── history/                 # Phase A/B progress reports (archived)
 │   └── runbooks/                # SRE runbooks for all 5 alert types
 │       ├── high-error-rate.md
 │       ├── high-latency.md
@@ -519,6 +519,15 @@ RAG_ENABLED=true                    # Enable multi-step investigation graph
 RAG_MAX_ITERATIONS=2                # Hard iteration cap (prevents unbounded loops)
 RAG_CONFIDENCE_THRESHOLD=0.75       # Min confidence to finalize without refinement
 SIMILARITY_MIN_CONFIDENCE=0.7       # Min confidence for similarity search retrieval
+RAG_REFINE_LOG_MAX_LINES=60         # Log line budget for refinement (errors/warnings kept first)
+
+# Read-only investigation tools (inside the RAG graph). Off by default.
+INVESTIGATION_TOOLS_ENABLED=false   # Let the LLM call read-only tools before answering
+INVESTIGATION_MAX_TOOL_CALLS=6      # Hard cap on tool calls per investigation
+INVESTIGATION_TOOL_BUDGET_S=30      # Wall-clock budget for the tool loop
+TOOL_TIMEOUT_S=5                    # Per-tool-call timeout
+TOOL_MAX_OUTPUT_BYTES=8192          # Tool results above this are truncated (truncated=true)
+# MONITORED_SERVICES=api,worker=worker-job  # Extra services the tools may read (allowlist)
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # Other Configuration
@@ -596,40 +605,57 @@ Plus:
 - **Dry-run mode** — `DRY_RUN=true` logs actions without executing any Docker calls
 - **Blast radius limits** — LOW=1 pod, MEDIUM=3 pods, HIGH=5 pods, CRITICAL=unlimited
 
+### Investigation tools and fallback visibility
+
+When `INVESTIGATION_TOOLS_ENABLED=true`, the RAG graph lets the LLM call four tools
+before it answers: `search_logs`, `query_metric` (fixed PromQL templates only),
+`recent_changes` (Docker inspect/events) and `similar_incidents`. The tools can only
+read. A test checks that no tool module calls a write API. Guardrails:
+
+- Services must be on an allowlist. Tool output is capped at 8 KB and secrets are
+  redacted. Each call has a 5 s timeout, and errors come back as `{"error": ...}`
+  results instead of exceptions.
+- The loop is limited to 6 calls or 30 s. After that the model must answer from what it has.
+- The final answer must match a strict schema (unknown keys are rejected). It cites
+  evidence by tool-call id, and only cited evidence goes into the incident and the post-mortem.
+- The tool loop's answer passes through the same policy, approval, verification
+  and rollback layers as every other analysis. Its main effect is on the RCA and its evidence.
+
+Each time the agent drops to a weaker path (rules → LLM, RAG graph → single-call
+LLM → safe IGNORE, a failed log or metric source, and so on), three things happen:
+it increments `aether_guard_investigation_fallback_total{from_path,to_path,reason}`,
+logs at ERROR with a traceback, and records the fallback on the incident report
+(`rca_method`, `investigation_fallbacks`). The Prometheus alert
+`AetherGuardInvestigationFallback` fires when the fallback rate stays above zero for
+15 minutes. It carries `component="aether-guard-agent"` and routes to the
+`aether-guard-humans` receiver, never back to the agent. That receiver calls the
+listener's `POST /notify/humans`, which forwards a plain-text summary to Telegram
+(`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) and never queues the alert for the agent.
+If Telegram is not configured or delivery fails, the endpoint returns 503, so the
+failure shows up in Alertmanager (`alertmanager_notifications_failed_total`).
+
+The impact of the tools on RCA accuracy **has not been measured yet**. Replaying
+recorded incidents can't evaluate them, because the tools read live state. Instead,
+`scripts/eval_investigation_tools.py` runs live chaos scenarios against the compose
+stack and compares tools off vs on for each one (see the script header for the
+`docker run` line). It makes real LLM calls. Details: [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md).
+
 ---
 
 ## Testing
 
-**280 tests** across Go and Python, all running in CI and **100% passing**.
+Python: 453 agent tests (452 pass, 1 skipped) and 21 listener tests. Go: unit tests for
+`target-service`, `event-tracker` and `sdk`. All of them run in CI.
 
 ```bash
-# Go — 27 tests (target-service: 14 tests, event-tracker: 3 tests, listener benchmarks: 10 tests)
-cd services/target-service && go test -race ./...
-cd services/event-tracker && go test -race ./...
-
-# Python agent — 239 tests total
-python3 -m pytest services/agent/tests/ -v
-
-# Breakdown by file:
-#   test_postmortem.py:            45 tests  (post-mortem generation)
-#   test_policy.py:                36 tests  (policy matrix, time gates, approval logic)
-#   test_rules.py:                 33 tests  (all 7 rule patterns, confidence scoring)
-#   test_verification.py:          23 tests  (metric validation, rollback decisions)
-#   test_parse_validate.py:        21 tests  (alert parsing, validation)
-#   test_remediation.py:           13 tests  (cooldown, Redis fallback, in-memory mode)
-#   test_incident_report.py:       11 tests  (outcome taxonomy, duration calculation)
-#   test_trend_based_patterns.py:  11 tests  (trend analysis patterns)
-#   test_webhook.py:               10 tests  (listener integration)
-#   test_goroutine_leak.py:         9 tests  (goroutine leak detection)
-#   test_embedding.py:              9 tests  (Voyage AI, pgvector, similarity search)
-#   test_override.py:               8 tests  (human override tracking, trust metrics)
-#   test_tracing.py:                7 tests  (OpenTelemetry tracing)
-#   test_benchmark_tracing.py:      2 tests  (tracing benchmarks)
-#   test_benchmark_real_tempo.py:   1 test   (Tempo integration)
-
-# Python listener — 14 tests (webhook, enrichment, queue)
-python3 -m pytest services/listener/tests/ --import-mode=importlib -v
+make setup         # one-time: Python 3.11 .venv with agent + listener deps
+make lint-py       # ruff (matches CI)
+make test-py       # agent + listener pytest suites
+make test          # Go tests (target-service, -race)
 ```
+
+Tests run with a placeholder `ANTHROPIC_API_KEY` and `DRY_RUN=true`, so they make no
+real LLM calls and no real remediation.
 
 **Test Coverage:**
 - ✅ All 8 rule patterns (OOM kill, restart loop, memory leak, CPU saturation, traffic spike, dependency failure, bad deployment, **goroutine leak**)
@@ -640,6 +666,9 @@ python3 -m pytest services/listener/tests/ --import-mode=importlib -v
 - ✅ **Incident storage** (Postgres + Redis dual-write, 48h TTL)
 - ✅ **Override tracking** (manual reversal, manual escalation, trust metrics computation)
 - ✅ **Trend analysis** (goroutine leak detection, confidence boosters, false positive guards)
+- ✅ **Investigation tools** (read-only guard, allowlist, redaction, size cap, timeouts, ReDoS-safe search)
+- ✅ **Tool loop** (call/time budget, evidence citation, provider tool-use for Anthropic + OpenAI)
+- ✅ **Fallback visibility** (counter labels, ERROR logs, import-failure regression, strict answer schema)
 
 ---
 
@@ -734,7 +763,7 @@ Each runbook: thresholds → mitigation commands → PromQL investigation → es
 | Monitored service | Go 1.25, `prometheus/client_golang`, `uber/zap` |
 | Metrics & alerting | Prometheus 2.48, Alertmanager 0.26, **Grafana 10.3** |
 | Alert enrichment | Python 3.11, FastAPI, Docker SDK |
-| **AI RCA engine (V2)** | **Hybrid: Rule Engine + Claude Sonnet 4.5** |
+| **AI RCA engine (V2)** | **Hybrid: Rule Engine + LLM (Claude or OpenAI) + LangGraph RAG** |
 | **Policy & Safety (V2)** | **Policy matrix + Verification + Auto-rollback** |
 | **State Management (V2)** | **Redis 7-alpine (distributed cooldown)** |
 | Remediation | Docker SDK (`docker restart`, `docker update`) |
@@ -750,7 +779,7 @@ Each runbook: thresholds → mitigation commands → PromQL investigation → es
 - [x] Policy engine for action gating
 - [x] Verification engine with auto-rollback
 - [x] Redis for distributed state
-- [x] 280 comprehensive unit tests (100% passing)
+- [x] Unit test suites for every safety layer
 - [x] Incident replay framework
 - [x] CI/CD pipeline (all tests passing)
 
@@ -781,6 +810,11 @@ Each runbook: thresholds → mitigation commands → PromQL investigation → es
 - [x] Cost/latency analysis (measured facts vs speculation)
 - [x] Backfill script for existing incidents
 - [x] 9 comprehensive tests (embedding, similarity, RAG flow)
+- [x] Graph fixed: since `ac78201` it had silently fallen back to single-call LLM (bad import + missing enrichment functions)
+- [x] Read-only investigation tools + bounded tool loop (behind `INVESTIGATION_TOOLS_ENABLED`, default off)
+- [x] Every fallback counted and alerted (`aether_guard_investigation_fallback_total`)
+- [x] Strict schema for LLM answers (unknown keys rejected, never acted on)
+- [ ] Live A/B evaluation of tools on vs off (not yet run)
 
 ### ✅ Completed (Priority 9: Real-Traffic Validation Service)
 - [x] GitHub Events API integration (public events feed)
@@ -824,7 +858,14 @@ Each runbook: thresholds → mitigation commands → PromQL investigation → es
 
 ---
 
-## Performance Benchmarks (V2)
+## Design Targets (V2)
+
+> These figures are **design targets and estimates, not measurements**. No
+> recorded-incident dataset or eval in this repo backs them yet. The rule-match
+> share in particular depends on your alert mix: in a deployment where rules rarely
+> fire, most incidents go to the LLM and cost scales accordingly. Measure with the
+> `aether_guard_incidents_total{matched_pattern}` (rule:* vs LLM paths) and
+> `aether_guard_investigation_fallback_total` before relying on them.
 
 | Metric | V1 (Python + LLM) | V2 (Hybrid) | Improvement |
 |--------|------------------|-------------|-------------|

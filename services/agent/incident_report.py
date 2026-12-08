@@ -14,7 +14,7 @@ Public API:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from typing import Any
 
@@ -41,7 +41,7 @@ class IncidentReport:
 
     # RCA
     trigger: str              # alertname (e.g., "SLOErrorBudgetBurnCritical")
-    matched_pattern: str      # "rule:oom_kill" | "llm_fallback" | "fallback_error"
+    matched_pattern: str      # "rule:oom_kill" | "llm_fallback" | "rag_investigation" | … (KNOWN_RCA_METHODS)
     confidence: float         # 0.0-1.0
     root_cause: str           # Human-readable root cause description
     reasoning: str            # Agent's reasoning / evidence
@@ -59,7 +59,7 @@ class IncidentReport:
     outcome: str  # auto_resolved | rolled_back | escalated_low_confidence | escalated_verification_failed | ignored
 
     # Metadata
-    rca_method: str           # "rule-based" | "llm-assisted" | "fallback-error"
+    rca_method: str           # path that produced the answer, see KNOWN_RCA_METHODS
     policy_blocked: bool
     approval_required: bool
     severity: str             # "critical" | "warning" | "info"
@@ -77,9 +77,32 @@ class IncidentReport:
                                         # Convention: "source:identifier" to track origin without
                                         # coupling to any specific user table or auth system.
 
+    # Every degraded path hit while producing this analysis
+    # ([{from_path, to_path, reason, error_type}], from fallbacks.record_fallback).
+    # Not a DB column: derived from full_analysis so every load path has it.
+    investigation_fallbacks: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.investigation_fallbacks and isinstance(self.full_analysis, dict):
+            self.investigation_fallbacks = list(
+                self.full_analysis.get("investigation_fallbacks") or [])
+
     def as_dict(self) -> dict[str, Any]:
         """Convert to dict for JSON serialization (Redis, Postgres)."""
         return asdict(self)
+
+
+# rca_method (set by agent.analyze_alert) → matched_pattern, the label trust
+# metrics (incidents_total / overrides_total) aggregate on. "rule-based" is
+# special-cased to rule:<name>. Anything missing here lands in
+# "unknown:<method>", which splits the trust metrics — add new paths here.
+KNOWN_RCA_METHODS: dict[str, str] = {
+    "llm-assisted": "llm_fallback",
+    "fallback-error": "fallback_error",
+    "rag-investigation": "rag_investigation",
+    "rag-investigation-tools": "rag_investigation_tools",
+    "self-alert-skipped": "self_alert_skipped",
+}
 
 
 def build_report(analysis: dict[str, Any]) -> IncidentReport:
@@ -105,10 +128,8 @@ def build_report(analysis: dict[str, Any]) -> IncidentReport:
     if rca_method == "rule-based":
         rule_name = analysis.get("rule_name", "unknown_rule")
         matched_pattern = f"rule:{rule_name}"
-    elif rca_method == "llm-assisted":
-        matched_pattern = "llm_fallback"
-    elif rca_method == "fallback-error":
-        matched_pattern = "fallback_error"
+    elif rca_method in KNOWN_RCA_METHODS:
+        matched_pattern = KNOWN_RCA_METHODS[rca_method]
     else:
         matched_pattern = f"unknown:{rca_method}"
 
@@ -285,6 +306,14 @@ def render_summary_table(report: IncidentReport) -> str:
     }
     outcome_display = f"{outcome_emoji.get(report.outcome, '❓')} {report.outcome.replace('_', ' ').title()}"
 
+    if report.investigation_fallbacks:
+        fallback_str = "⚠️ " + "; ".join(
+            f"{f.get('from_path')} → {f.get('to_path')} ({f.get('reason')})"
+            for f in report.investigation_fallbacks
+        )
+    else:
+        fallback_str = "none"
+
     return f"""\
 ## Incident Summary
 
@@ -295,6 +324,8 @@ def render_summary_table(report: IncidentReport) -> str:
 | **Duration** | {duration_str} |
 | **Trigger** | `{report.trigger}` |
 | **Pattern Matched** | `{report.matched_pattern}` |
+| **Investigation Path** | `{report.rca_method}` |
+| **Fallbacks** | {fallback_str} |
 | **Confidence** | {confidence_pct} |
 | **Action Taken** | **{report.action_taken}** |
 | **Outcome** | {outcome_display} |

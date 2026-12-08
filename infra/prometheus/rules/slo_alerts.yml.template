@@ -164,3 +164,32 @@ groups:
   # ── Inhibition context (referenced in alertmanager.yml) ────────────────────
   # When TargetServiceDown is firing, all other alerts are noise — the root cause
   # is the outage itself. Alertmanager inhibit_rules handle the suppression.
+
+  # ── Agent self-monitoring ───────────────────────────────────────────────────
+  # Alerts about the agent itself carry component="aether-guard-agent".
+  # Alertmanager routes them to a receiver that does NOT feed the agent, and the
+  # agent refuses to analyse them, so it never "remediates" its own failures.
+  - name: aether_guard_agent_health
+    rules:
+      # The investigation path degraded (graph → single-call LLM, retrieval
+      # failed, LLM answer rejected, …) continuously for 15 minutes. This is the
+      # signal that would have exposed the RAG graph being dead since ac78201.
+      # Breakdown by from_path/to_path/reason is in the alert labels.
+      - alert: AetherGuardInvestigationFallback
+        expr: |
+          sum by (from_path, to_path, reason) (
+            rate(aether_guard_investigation_fallback_total[5m])
+          ) > 0
+        for: 15m
+        labels:
+          severity: warning
+          team: aether-guard
+          component: aether-guard-agent
+        annotations:
+          summary: "Aether-Guard investigation degrading: {{ $labels.from_path }} → {{ $labels.to_path }} ({{ $labels.reason }})"
+          description: >
+            The agent has been falling back from {{ $labels.from_path }} to
+            {{ $labels.to_path }} (reason: {{ $labels.reason }}) for at least
+            15 minutes. Incidents in this window were produced by a weaker
+            investigation path. Check the agent's ERROR logs (they carry the
+            traceback) and the investigation_fallbacks field on recent incidents.

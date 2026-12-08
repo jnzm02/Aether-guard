@@ -173,6 +173,72 @@ Aether-Guard is **not** an "autonomous AI agent." It is an **AI-assisted inciden
 - Few-shot examples added to LLM prompt
 - **Example:** "Last time MemorySaturation fired with similar logs, RESTART worked"
 
+**RAG Investigation Graph** (`investigation_graph.py`)
+- Runs when no rule matches with confidence ≥ 0.85 and `RAG_ENABLED=true`.
+- `retrieve_similar_incidents` (pgvector) → `form_hypothesis` (one LLM call) →
+  if confidence < `RAG_CONFIDENCE_THRESHOLD` and fewer than `RAG_MAX_ITERATIONS`
+  rounds have run, one more round of investigation → `finalize`.
+- With `INVESTIGATION_TOOLS_ENABLED=false` (default) a round is
+  `gather_more_context` (last 10 min of `TARGET_CONTAINER` logs, re-queried
+  golden-signal snapshot) → `refine_hypothesis`. Logs are fitted to a line budget
+  (`RAG_REFINE_LOG_MAX_LINES`, default 60) that keeps error/warn lines first.
+- If the graph raises, `analyze_alert` falls back to the single-call LLM path.
+
+**Read-only tool loop** (`investigation_loop.py`, `investigation_tools.py`)
+
+With `INVESTIGATION_TOOLS_ENABLED=true`, a round is `investigate_with_tools`: the
+LLM gets native tool calling (`LLMProvider.generate_with_tools`, Anthropic and
+OpenAI) over four read-only tools:
+
+| Tool | Reads |
+|------|-------|
+| `search_logs(service, window_minutes, pattern?, max_lines?)` | Container logs via Docker `logs`, optional `|`-separated literal terms (not a regex), newest first |
+| `query_metric(template, service, window_minutes)` | Prometheus `query_range` for one of `error_rate`, `latency_p99`, `memory_bytes`, `restarts`, `goroutines` |
+| `recent_changes(service, window_minutes)` | Docker inspect + events: create/start/restart/die/oom/kill, image changes |
+| `similar_incidents(query_text, k?)` | pgvector search, including human override status |
+
+Guardrails are enforced in code, not only in the prompt:
+- **No write path.** The tools module never imports `remediation`, `policy` or
+  `verification` and calls no Docker mutating method; a test scans its AST and
+  source for both. Unknown tool names (e.g. a "restart") return an error result.
+- **Allowlist.** `service` must be `TARGET_CONTAINER` or listed in
+  `MONITORED_SERVICES` (`name` or `name=prometheus_job`). PromQL comes only from
+  the fixed template table; the model picks a template name.
+- **Bounded output.** Secrets (bearer tokens, `password=`/`token=`/`api_key=`
+  values, credentials in connection strings, `sk-…`, `ghp_…`, AWS keys, JWTs)
+  are redacted from every result, which is then capped at
+  `TOOL_MAX_OUTPUT_BYTES` (8 KB) with `"truncated": true`.
+- **Bounded time.** Each call has a `TOOL_TIMEOUT_S` (5 s) timeout. Log filters
+  are literal terms, never model-supplied regex: a regex like `(a|aa)+$` could
+  backtrack for minutes, and Python's `re` cannot be interrupted by a timeout.
+- **Errors don't raise.** A failed call returns `{"error": ...}` to the model.
+- **Budget per investigation:** at most `INVESTIGATION_MAX_TOOL_CALLS` (6) tool
+  calls and `INVESTIGATION_TOOL_BUDGET_S` (30 s) of exploration, across graph
+  rounds. Calls beyond the budget are not executed. The model then gets one
+  final turn (`INVESTIGATION_FINALIZE_TIMEOUT_S`, 20 s) to answer from the
+  evidence it has; if it gives no valid answer, the previous hypothesis stands.
+- **Same gates as every LLM answer.** The final JSON is validated by
+  `agent._parse_and_validate` (schema, action allowlist, root_cause contract,
+  confidence gate), and the resulting action still goes through policy →
+  remediation (`DRY_RUN`) → verification → rollback unchanged.
+
+Evidence: every tool result gets an id (`E1`, `E2`, …). The model lists the ids
+its conclusion relies on in `evidence_ids`; `finalize` turns those into an
+`evidence` list (tool, arguments, result summary) built from what the tools
+actually returned. The model cannot add evidence it did not fetch. All calls,
+the budget state and token usage are in `rag_metadata`. Both are stored in the
+incident report's `full_analysis` (visible at `GET /incidents/{id}`), and the
+post-mortem gets an "Investigation Evidence" section.
+
+Observability: one OpenTelemetry span per tool call (`investigation_tool:<name>`)
+under an `investigation_tool_loop` span; Prometheus
+`aether_guard_tool_calls_total{tool,outcome}` (outcome: `ok`, `invalid_input`,
+`timeout`, `io_error`, `internal_error`) and
+`aether_guard_tool_call_duration_seconds{tool}`.
+
+Not included: Kubernetes tools. Remediation runs through the Docker SDK and the
+k8s path only logs intent, so k8s read tools would not match what the agent acts on.
+
 ---
 
 ### Safety Layer

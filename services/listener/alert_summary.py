@@ -60,7 +60,9 @@ def format_telegram_message(stats: dict[str, int]) -> str:
     return message
 
 
-async def send_telegram_message(message: str, bot_token: str, chat_id: str) -> bool:
+async def send_telegram_message(
+    message: str, bot_token: str, chat_id: str, parse_mode: str | None = "Markdown"
+) -> bool:
     """
     Send a message to Telegram.
 
@@ -77,20 +79,22 @@ async def send_telegram_message(message: str, bot_token: str, chat_id: str) -> b
         return False
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": message,
-        "parse_mode": "Markdown",
-    }
+    payload = {"chat_id": chat_id, "text": message}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
 
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
-            log.info("✅ Daily alert summary sent to Telegram")
+            log.info("✅ Message sent to Telegram")
             return True
+    except httpx.HTTPStatusError as exc:
+        # Never log str(exc): it contains the request URL, which embeds the bot token.
+        log.error("❌ Failed to send Telegram message: HTTP %s", exc.response.status_code)
+        return False
     except Exception as exc:
-        log.error(f"❌ Failed to send Telegram message: {exc}")
+        log.error("❌ Failed to send Telegram message: %s", type(exc).__name__)
         return False
 
 

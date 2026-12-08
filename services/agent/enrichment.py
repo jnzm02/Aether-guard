@@ -50,7 +50,10 @@ try:
     log.info("Docker socket connected — log fetching enabled")
 except Exception as exc:
     _docker_client = None
-    log.warning("Docker socket unavailable (%s) — log lines will be empty", exc)
+    # Imported lazily-safe: fallbacks → metrics has no dependency on this module.
+    import fallbacks
+    fallbacks.record_fallback("docker_client", "unavailable", exc,
+                              detail="container log reads will return placeholders")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Prometheus golden-signal metrics
@@ -115,6 +118,8 @@ async def fetch_prometheus_snapshot() -> dict[str, Any]:
         Example: {"error_ratio_5m": 0.03, "latency_p99_5m_seconds": 0.25, ...}
     """
     snapshot: dict[str, Any] = {}
+    failed: list[str] = []
+    first_exc: BaseException | None = None
     async with httpx.AsyncClient(timeout=5.0) as client:
         for label, expr in _KEY_METRICS:
             try:
@@ -126,8 +131,15 @@ async def fetch_prometheus_snapshot() -> dict[str, Any]:
                 result = resp.json().get("data", {}).get("result", [])
                 snapshot[label] = float(result[0]["value"][1]) if result else None
             except Exception as exc:
-                log.warning("Prometheus query failed [%s]: %s", label, exc)
+                failed.append(label)
+                first_exc = first_exc or exc
                 snapshot[label] = None
+    if failed:
+        # One count per snapshot (not per query) keeps the signal readable.
+        import fallbacks
+        fallbacks.record_fallback(
+            "prometheus_snapshot", "null_metrics", first_exc,
+            detail=f"{len(failed)}/{len(_KEY_METRICS)} queries failed: {', '.join(failed)}")
     return snapshot
 
 
@@ -143,17 +155,64 @@ def fetch_container_logs(container_name: str, tail: int = 100) -> list[str]:
         List of log line strings with timestamps.
         Returns error message strings if Docker unavailable or container not found.
     """
+    import fallbacks
+
     if _docker_client is None:
+        fallbacks.record_fallback("container_logs", "placeholder_lines", reason="io_error",
+                                  detail="Docker socket unavailable")
         return ["[Docker socket unavailable — log fetching disabled]"]
     try:
         container = _docker_client.containers.get(container_name)
         raw: bytes = container.logs(tail=tail, timestamps=True)
         return raw.decode("utf-8", errors="replace").splitlines()
-    except docker.errors.NotFound:
+    except docker.errors.NotFound as exc:
+        fallbacks.record_fallback("container_logs", "placeholder_lines", exc,
+                                  detail=f"container {container_name!r} not found")
         return [f"[container '{container_name}' not found]"]
     except Exception as exc:
-        log.warning("Log fetch failed for container '%s': %s", container_name, exc)
+        fallbacks.record_fallback("container_logs", "placeholder_lines", exc,
+                                  detail=f"container {container_name!r}")
         return [f"[log fetch error: {exc}]"]
+
+
+class LogSourceUnavailable(OSError):
+    """The Docker socket is not connected, so container logs cannot be read."""
+
+
+# I/O-level failures a log/metric read can legitimately hit. Callers that want
+# graceful degradation catch THESE, never bare Exception, so programming errors
+# (AttributeError, TypeError, NameError …) still surface.
+# requests.RequestException (used by docker-py) subclasses OSError.
+SOURCE_IO_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    docker.errors.DockerException,
+    httpx.HTTPError,
+    asyncio.TimeoutError,
+)
+
+
+def read_container_logs(
+    container_name: str,
+    since_minutes: int | None = None,
+    tail: int = 200,
+) -> list[str]:
+    """
+    Read recent log lines from a container. READ-ONLY (Docker `logs` API only).
+
+    Unlike fetch_container_logs(), this does not turn failures into fake log
+    lines: it raises LogSourceUnavailable / docker.errors.* / OSError so the
+    caller can tell "no data" apart from "source broken".
+
+    Returns lines oldest → newest, each prefixed with its Docker timestamp.
+    """
+    if _docker_client is None:
+        raise LogSourceUnavailable("Docker socket unavailable")
+    container = _docker_client.containers.get(container_name)
+    kwargs: dict[str, Any] = {"tail": tail, "timestamps": True}
+    if since_minutes is not None:
+        kwargs["since"] = int(datetime.now(timezone.utc).timestamp()) - since_minutes * 60
+    raw: bytes = container.logs(**kwargs)
+    return raw.decode("utf-8", errors="replace").splitlines()
 
 
 async def enrich_alert(raw_alert: dict[str, Any], generate_id: bool = True) -> dict[str, Any]:

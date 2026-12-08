@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from prometheus_client import Counter, generate_latest, CONTENT_TYPE_LATEST
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 
 if TYPE_CHECKING:
     from incident_storage import IncidentStorage
@@ -39,6 +39,29 @@ overrides_total = Counter(
     labelnames=["matched_pattern", "override_status"],
 )
 
+# Read-only investigation tool calls (investigation_tools.run_tool)
+# outcome: ok | invalid_input | timeout | io_error | internal_error
+tool_calls_total = Counter(
+    "aether_guard_tool_calls_total",
+    "Investigation tool calls made by the LLM, labeled by tool and outcome",
+    labelnames=["tool", "outcome"],
+)
+
+tool_call_duration_seconds = Histogram(
+    "aether_guard_tool_call_duration_seconds",
+    "Latency of investigation tool calls",
+    labelnames=["tool"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+)
+
+# Degraded investigation paths (fallbacks.record_fallback). Labels are fixed
+# path names + a reason class; exception text never becomes a label.
+investigation_fallback_total = Counter(
+    "aether_guard_investigation_fallback_total",
+    "Times the investigation path degraded to a weaker path",
+    labelnames=["from_path", "to_path", "reason"],
+)
+
 # ── Metric Population Functions ───────────────────────────────────────────────
 
 def record_incident(matched_pattern: str, outcome: str) -> None:
@@ -59,6 +82,12 @@ def record_override(matched_pattern: str, override_status: str) -> None:
     """
     overrides_total.labels(matched_pattern=matched_pattern, override_status=override_status).inc()
     log.debug("Metrics: overrides_total{%s, %s} += 1", matched_pattern, override_status)
+
+
+def record_tool_call(tool: str, outcome: str, duration_s: float) -> None:
+    """Record one investigation tool call (count by outcome + latency)."""
+    tool_calls_total.labels(tool=tool, outcome=outcome).inc()
+    tool_call_duration_seconds.labels(tool=tool).observe(duration_s)
 
 
 async def populate_metrics_from_storage(storage: IncidentStorage) -> None:

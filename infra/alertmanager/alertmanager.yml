@@ -22,6 +22,14 @@ route:
   repeat_interval: 1h    # don't re-notify more than once per hour by default
 
   routes:
+    # Alerts about the agent itself must never reach the agent (it would run
+    # RCA on its own failure and might pick an action against the monitored
+    # service). They go to a human via the listener's /notify/humans (Telegram).
+    - matchers:
+        - component="aether-guard-agent"
+      receiver: "aether-guard-humans"
+      continue: false
+
     # Critical alerts: page fast, re-page often.
     - matchers:
         - severity="critical"
@@ -38,6 +46,15 @@ route:
 
 # ── Receivers ─────────────────────────────────────────────────────────────────
 receivers:
+  # Human-only receiver for agent self-monitoring. It goes to the listener's
+  # /notify/humans endpoint, which forwards to Telegram and never enqueues the
+  # alert for the agent. Unset TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID → the endpoint
+  # returns 503 and alertmanager_notifications_failed_total increases.
+  - name: "aether-guard-humans"
+    webhook_configs:
+      - url: "http://listener:8081/notify/humans"
+        send_resolved: true
+
   - name: "aether-guard-listener"
     webhook_configs:
       - url: "http://listener:8081/webhook"

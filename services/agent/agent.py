@@ -32,7 +32,7 @@ from typing import Any
 import anthropic
 import httpx
 from fastapi import FastAPI, HTTPException, BackgroundTasks
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.responses import Response
 
 from prompt import SYSTEM_PROMPT, build_user_prompt
@@ -42,6 +42,7 @@ from incident_report import build_report
 from incident_storage import get_storage
 import metrics
 import enrichment
+import fallbacks
 import tracing  # OpenTelemetry setup
 from opentelemetry import trace
 from llm_provider import create_llm_provider, get_provider_info, validate_provider_config, LLMProvider
@@ -109,6 +110,8 @@ class IncidentReportResponse(BaseModel):
     action_taken: str = Field(..., examples=["RESTART"])
     outcome: str = Field(..., examples=["auto_resolved"])
     severity: str = Field(..., examples=["critical"])
+    rca_method: str = Field("unknown", examples=["rag-investigation"])
+    fallback_count: int = Field(0, examples=[0])
 
 
 class IncidentListResponse(BaseModel):
@@ -166,7 +169,9 @@ try:
     _rule_engine = RuleEngine()
     log.info("✨ V2 components loaded: Hybrid RCA + Policy + Verification + Replay")
 except ImportError as e:
-    log.warning("⚠️  V2 components not available: %s — falling back to V1 behavior", e)
+    # V1 mode means no rule engine AND no policy gate — never let that be silent.
+    fallbacks.record_fallback("v2_hybrid", "v1_llm_only", e,
+                              detail="V2 components (rules/policy/verification) failed to import")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration
@@ -186,6 +191,21 @@ POSTMORTEM_DIR       = Path(os.getenv("POSTMORTEM_DIR",    "/app/data/postmortem
 DRY_RUN              = os.getenv("DRY_RUN", "false").lower() == "true"
 
 VALID_ACTIONS = {"RESTART", "SCALE", "ROLLBACK", "IGNORE"}
+
+# Label value carried by alerts about the agent itself (infra/prometheus/rules).
+SELF_ALERT_COMPONENT = "aether-guard-agent"
+
+# Provider API errors retried by the single-call path. Before, only Anthropic's
+# were caught, so with LLM_PROVIDER=openai an API error escaped analyze_alert
+# instead of being retried and degrading to the safe IGNORE record.
+import llm_provider as _llm_provider_mod  # noqa: E402
+
+_RATE_LIMIT_ERRORS: tuple[type[BaseException], ...] = tuple(
+    m.RateLimitError for m in (anthropic, _llm_provider_mod.openai) if m is not None
+)
+_PROVIDER_API_ERRORS: tuple[type[BaseException], ...] = tuple(
+    m.APIError for m in (anthropic, _llm_provider_mod.openai) if m is not None
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # State
@@ -282,10 +302,40 @@ async def call_llm(user_prompt: str, attempt: int = 1) -> dict[str, Any]:
     return _parse_and_validate(raw_text)
 
 
-def _parse_and_validate(raw: str) -> dict[str, Any]:
+class LLMAnswer(BaseModel):
     """
-    Parse Claude's response as JSON and validate the required schema fields.
-    Raises ValueError with a descriptive message on any failure.
+    The exact top-level schema of an LLM RCA answer (see prompt.SYSTEM_PROMPT).
+
+    extra="forbid": an unknown key (e.g. a model-invented "verification" or
+    "policy_blocked") is a rejected answer, never data that flows on into the
+    analysis dict, where downstream code might read it. Value checks (action
+    allowlist, root_cause contract, confidence gate) stay in _parse_and_validate.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    # Fields that drive decisions or get string-concatenated are typed;
+    # free-text fields keep their historical loose typing (models sometimes
+    # return recommended_followup as a list, which existing records contain).
+    analysis: Any
+    root_cause: str
+    confidence: Any          # numeric check below (keeps int → float, as before)
+    action: str
+    reasoning: str
+    slo_impact: Any = None
+    recommended_followup: Any = None
+
+
+class ToolLoopAnswer(LLMAnswer):
+    """Tool-loop final answer: the standard schema plus the evidence it relies on."""
+    evidence_ids: list[str | int] = []
+
+
+def _parse_and_validate(raw: str, schema: type[LLMAnswer] = LLMAnswer) -> dict[str, Any]:
+    """
+    Parse an LLM response as JSON and validate it against `schema` (strict:
+    unknown top-level keys are rejected). Raises ValueError with a descriptive
+    message on any failure; callers count that as a validation_error fallback
+    and never act on a rejected answer.
     """
     # Strip markdown fences if present (defensive)
     if "```" in raw:
@@ -300,10 +350,22 @@ def _parse_and_validate(raw: str) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise ValueError(f"Response is not valid JSON: {exc}\n---\n{raw[:500]}") from exc
 
+    if not isinstance(data, dict):
+        raise ValueError(f"Response must be a JSON object, got {type(data).__name__}")
+
     required = ["analysis", "root_cause", "confidence", "action", "reasoning"]
     missing = [k for k in required if k not in data]
     if missing:
         raise ValueError(f"Response missing required fields: {missing}")
+
+    allowed = set(schema.model_fields)
+    unknown = sorted(k for k in data if k not in allowed)
+    if unknown:
+        raise ValueError(f"Response has unknown top-level fields: {unknown}")
+    try:
+        data = schema.model_validate(data).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        raise ValueError(f"Response failed schema validation: {exc}") from exc
 
     if not isinstance(data["confidence"], (int, float)):
         raise ValueError(f"confidence must be numeric, got {type(data['confidence'])}")
@@ -324,8 +386,10 @@ def _parse_and_validate(raw: str) -> dict[str, Any]:
     try:
         from policy import RootCauseCategory
         valid_causes = {c.value for c in RootCauseCategory}
-    except Exception:
-        valid_causes = set()  # V1 mode (no policy layer) — nothing to enforce
+    except Exception as exc:
+        # V1 mode (no policy layer) — the root_cause contract cannot be enforced.
+        fallbacks.record_fallback("root_cause_contract", "unenforced", exc)
+        valid_causes = set()
     if valid_causes:
         normalized = str(data["root_cause"]).strip().lower().replace(" ", "_")
         if normalized not in valid_causes:
@@ -355,6 +419,18 @@ def _parse_and_validate(raw: str) -> dict[str, Any]:
 
 async def analyze_alert(alert: dict) -> dict[str, Any]:
     """
+    Run the RCA pipeline and attach every fallback that happened along the way
+    (`investigation_fallbacks`), so the analysis and its incident report say
+    which path actually produced the result and what degraded.
+    """
+    with fallbacks.collect() as degraded:
+        analysis = await _analyze_alert_inner(alert)
+    analysis["investigation_fallbacks"] = degraded
+    return analysis
+
+
+async def _analyze_alert_inner(alert: dict) -> dict[str, Any]:
+    """
     V2 Hybrid RCA pipeline for a single alert:
       1. Try rule-based triage first (fast, deterministic)
       2. If no rule matches or confidence <0.85 → LLM analysis
@@ -369,6 +445,31 @@ async def analyze_alert(alert: dict) -> dict[str, Any]:
     trace_id_hex = alert.get("trace_id")  # W3C trace ID from Listener
 
     log.info("Analyzing alert  id=%s  alertname=%s", alert_id, alertname)
+
+    # Alerts ABOUT the agent (e.g. AetherGuardInvestigationFallback) must never be
+    # diagnosed or remediated BY the agent: RCA on them could pick an action
+    # against the monitored service. Alertmanager routes them elsewhere; this is
+    # the second line of defence if a config still sends them here.
+    if alert.get("labels", {}).get("component") == SELF_ALERT_COMPONENT:
+        log.warning("Alert %s (%s) is about the agent itself — not analysing it", alert_id, alertname)
+        return {
+            "analysis": "Alert concerns the Aether-Guard agent itself; it is not analysed or remediated by the agent.",
+            "root_cause": "unknown",
+            "confidence": 0.0,
+            "action": "IGNORE",
+            "reasoning": "Self-monitoring alert — handled by humans, never by automated remediation.",
+            "slo_impact": "n/a",
+            "recommended_followup": "Check aether_guard_investigation_fallback_total and the agent's ERROR logs.",
+            "alert_id": alert_id,
+            "alertname": alertname,
+            "alert_status": alert.get("status"),
+            "alert_labels": alert.get("labels", {}),
+            "analyzed_at": datetime.now(timezone.utc).isoformat(),
+            "model": CLAUDE_MODEL,
+            "dry_run": DRY_RUN,
+            "rca_method": "self-alert-skipped",
+            "v2_enabled": V2_ENABLED,
+        }
 
     # Priority 5: Link to trace started by Listener (or create new root span if missing)
     # Extract trace context from alert's trace_id
@@ -439,7 +540,7 @@ async def analyze_alert(alert: dict) -> dict[str, Any]:
                             rule_match.rule_name,
                         )
             except Exception as exc:
-                log.warning("Rule engine failed: %s — falling back to LLM", exc)
+                fallbacks.record_fallback("rules", "llm", exc, detail="rule engine raised")
 
         # ────────────────────────────────────────────────────────────────────────
         # V1/V2: LLM analysis (fallback or primary path)
@@ -460,14 +561,19 @@ async def analyze_alert(alert: dict) -> dict[str, Any]:
                         from investigation_graph import run_investigation_graph
                         log.info("Starting RAG investigation (Priority 8)")
                         raw_analysis = await run_investigation_graph(alert)
-                        rca_method = "rag-investigation"
+                        rca_method = raw_analysis.get("rag_metadata", {}).get(
+                            "investigation_path", "rag-investigation")
                         llm_span.set_attribute("rag.enabled", True)
                         llm_span.set_attribute("rag.success", True)
                         if "rag_metadata" in raw_analysis:
                             llm_span.set_attribute("rag.iterations", raw_analysis["rag_metadata"].get("iteration_count", 0))
                             llm_span.set_attribute("rag.similar_incidents", raw_analysis["rag_metadata"].get("similar_incidents_retrieved", 0))
                     except Exception as exc:
-                        log.warning("RAG investigation failed: %s — falling back to single-call LLM", exc)
+                        # This is the branch that hid the dead graph (ac78201): it must be loud.
+                        reason = fallbacks.record_fallback(
+                            "rag_investigation", "single_call_llm", exc,
+                            detail=f"alert {alert_id}")
+                        llm_span.set_attribute("rag.fallback_reason", reason)
                         llm_span.set_attribute("rag.enabled", True)
                         llm_span.set_attribute("rag.success", False)
                         llm_span.set_attribute("rag.fallback", True)
@@ -487,22 +593,30 @@ async def analyze_alert(alert: dict) -> dict[str, Any]:
                             break
                         except ValueError as exc:
                             last_error = exc
-                            log.warning("Parse attempt %d failed: %s", attempt, exc)
+                            fallbacks.record_fallback(
+                                "single_call_llm", "retry", exc,
+                                detail=f"attempt {attempt}: answer rejected")
                             await asyncio.sleep(1)
-                        except anthropic.RateLimitError as exc:
+                        except _RATE_LIMIT_ERRORS as exc:
                             last_error = exc
                             wait = 30
-                            log.warning("Rate limited — waiting %ds", wait)
+                            fallbacks.record_fallback(
+                                "single_call_llm", "retry", exc, reason="llm_error",
+                                detail=f"attempt {attempt}: rate limited, waiting {wait}s")
                             await asyncio.sleep(wait)
-                        except anthropic.APIError as exc:
+                        except _PROVIDER_API_ERRORS as exc:
                             last_error = exc
-                            log.error("Claude API error (attempt %d): %s", attempt, exc)
+                            fallbacks.record_fallback(
+                                "single_call_llm", "retry", exc,
+                                detail=f"attempt {attempt}: provider API error")
                             _stats["api_errors"] += 1
                             await asyncio.sleep(5)
 
                     if raw_analysis is None:
                         # All attempts failed — produce a safe fallback record
-                        log.error("All Claude attempts failed for alert %s: %s", alert_id, last_error)
+                        fallbacks.record_fallback(
+                            "single_call_llm", "safe_ignore", last_error,
+                            detail=f"all 3 attempts failed for alert {alert_id}")
                         llm_span.set_attribute("llm.success", False)
                         llm_span.set_attribute("llm.error", str(last_error))
                         raw_analysis = {
@@ -1156,6 +1270,8 @@ async def list_incidents(limit: int = 50):
                         action_taken=r.action_taken,
                         outcome=r.outcome,
                         severity=r.severity,
+                        rca_method=r.rca_method,
+                        fallback_count=len(r.investigation_fallbacks),
                     )
                     for r in reports
                 ],

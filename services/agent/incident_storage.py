@@ -851,7 +851,9 @@ class IncidentStorage:
             Sorted by distance ascending (most similar first)
         """
         if not self._postgres_available or not self._postgres:
-            log.warning("Postgres unavailable — cannot perform similarity search")
+            import fallbacks
+            fallbacks.record_fallback("similarity_search", "no_similar_incidents",
+                                      reason="io_error", detail="Postgres unavailable")
             return []
 
         # Use env var default if min_confidence not specified
@@ -907,7 +909,8 @@ class IncidentStorage:
             return results
 
         except Exception as exc:
-            log.error("Similarity search failed: %s", exc)
+            import fallbacks
+            fallbacks.record_fallback("similarity_search", "no_similar_incidents", exc)
             return []
 
     async def get_all_without_embeddings(self, limit: int | None = None) -> list[dict]:

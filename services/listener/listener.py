@@ -28,7 +28,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from alert_summary import send_daily_summary
+from alert_summary import send_daily_summary, send_telegram_message
 import tracing  # OpenTelemetry setup
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
@@ -423,6 +423,57 @@ async def receive_webhook(request: Request):
         )
 
     return {"status": "accepted", "enqueued": len(enriched)}
+
+
+# Labels worth showing a human; everything else stays in Alertmanager.
+_HUMAN_LABELS = ("alertname", "severity", "from_path", "to_path", "reason", "component")
+_MAX_HUMAN_ALERTS = 10
+
+
+def format_human_notification(payload: dict) -> str:
+    """Plain-text summary of an Alertmanager webhook payload for a human."""
+    alerts = payload.get("alerts", []) or []
+    lines = [f"[{str(payload.get('status', 'unknown')).upper()}] Aether-Guard self-monitoring "
+             f"({len(alerts)} alert{'s' if len(alerts) != 1 else ''})"]
+    for alert in alerts[:_MAX_HUMAN_ALERTS]:
+        labels = alert.get("labels", {}) or {}
+        shown = " ".join(f"{k}={labels[k]}" for k in _HUMAN_LABELS if k in labels)
+        lines.append(f"- {alert.get('status', '?')}: {shown}")
+        summary = (alert.get("annotations", {}) or {}).get("summary")
+        if summary:
+            lines.append(f"  {summary}")
+    if len(alerts) > _MAX_HUMAN_ALERTS:
+        lines.append(f"... and {len(alerts) - _MAX_HUMAN_ALERTS} more (see Alertmanager)")
+    return "\n".join(lines)
+
+
+@app.post(
+    "/notify/humans",
+    tags=["alertmanager"],
+    summary="Forward alerts about Aether-Guard itself to a human (Telegram)",
+    responses={
+        200: {"description": "Delivered to Telegram"},
+        503: {"description": "Telegram not configured or delivery failed (Alertmanager will retry)"},
+    },
+)
+async def notify_humans(request: Request):
+    """
+    Receiver for alerts about the agent itself (component="aether-guard-agent").
+
+    These alerts must never reach the agent: this endpoint does NOT enqueue
+    anything into alert_queue. It only forwards a plain-text summary to Telegram.
+    On failure it returns 503 so Alertmanager records a failed notification
+    (alertmanager_notifications_failed_total) instead of dropping it silently.
+    """
+    payload = await request.json()
+    message = format_human_notification(payload)
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        log.error("Self-monitoring alert NOT delivered: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID unset\n%s",
+                  message)
+        raise HTTPException(status_code=503, detail="human notifier not configured")
+    if not await send_telegram_message(message, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, parse_mode=None):
+        raise HTTPException(status_code=503, detail="human notification delivery failed")
+    return {"status": "delivered", "alerts": len(payload.get("alerts", []) or [])}
 
 
 @app.get(

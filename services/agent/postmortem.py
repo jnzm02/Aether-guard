@@ -17,6 +17,8 @@ Public API:
 
 from __future__ import annotations
 
+import json
+
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,6 +96,7 @@ def generate(analysis: dict[str, Any]) -> str:
         _impact_section(analysis),
         _timeline_section(analysis),
         _root_cause_section(analysis),
+        *_investigation_evidence_section(analysis),
         _contributing_factors_section(analysis),
         _detection_section(analysis),
         _resolution_section(analysis),
@@ -232,6 +235,43 @@ def _root_cause_section(a: dict) -> str:
 **Agent Confidence:** {confidence:.0%} ({conf_label})
 
 **Reasoning:** {reasoning}"""
+
+
+def _investigation_evidence_section(a: dict) -> list[str]:
+    """
+    Tool calls the conclusion relied on (INVESTIGATION_TOOLS_ENABLED path only).
+    Returns [] when there is no tool evidence, so other reports are unchanged.
+    """
+    meta = a.get("rag_metadata") or {}
+    if not meta.get("tools_enabled"):
+        return []
+    evidence = a.get("evidence") or []
+    all_calls = meta.get("tool_calls") or []
+
+    def _cell(text: Any) -> str:
+        return str(text).replace("|", "\\|").replace("\n", " ")
+
+    if evidence:
+        rows = "\n".join(
+            f"| {_cell(e.get('evidence_id'))} | `{_cell(e.get('tool'))}` | "
+            f"`{_cell(json.dumps(e.get('arguments', {})))}` | {_cell(e.get('summary'))} |"
+            for e in evidence if isinstance(e, dict)
+        )
+        body = f"""\
+| ID | Tool | Arguments | Result summary |
+|---|---|---|---|
+{rows}"""
+    else:
+        body = "*The agent did not cite any tool results for its conclusion.*"
+
+    budget_note = " Tool budget was exhausted." if meta.get("tool_budget_exhausted") else ""
+    return [f"""\
+## Investigation Evidence
+
+Read-only tool calls the diagnosis relies on ({len(evidence)} cited of \
+{len(all_calls)} made).{budget_note}
+
+{body}"""]
 
 
 def _contributing_factors_section(a: dict) -> str:
