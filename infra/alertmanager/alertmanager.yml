@@ -24,8 +24,7 @@ route:
   routes:
     # Alerts about the agent itself must never reach the agent (it would run
     # RCA on its own failure and might pick an action against the monitored
-    # service). They stop here, visible in the Alertmanager / Prometheus UI.
-    # Point "aether-guard-humans" at Slack/PagerDuty/email when one exists.
+    # service). They go to a human via the listener's /notify/humans (Telegram).
     - matchers:
         - component="aether-guard-agent"
       receiver: "aether-guard-humans"
@@ -47,9 +46,14 @@ route:
 
 # ── Receivers ─────────────────────────────────────────────────────────────────
 receivers:
-  # Human-only receiver for agent self-monitoring. Intentionally no webhook to
-  # the listener/agent. No notifier is configured in this repo yet.
+  # Human-only receiver for agent self-monitoring. It goes to the listener's
+  # /notify/humans endpoint, which forwards to Telegram and never enqueues the
+  # alert for the agent. Unset TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID → the endpoint
+  # returns 503 and alertmanager_notifications_failed_total increases.
   - name: "aether-guard-humans"
+    webhook_configs:
+      - url: "http://listener:8081/notify/humans"
+        send_resolved: true
 
   - name: "aether-guard-listener"
     webhook_configs:

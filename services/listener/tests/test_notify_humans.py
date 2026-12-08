@@ -1,0 +1,116 @@
+"""
+/notify/humans: alerts about Aether-Guard itself go to a human, never to the agent.
+"""
+import os
+import pathlib
+import sys
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import alert_summary  # noqa: E402
+import listener  # noqa: E402
+
+REPO = pathlib.Path(__file__).resolve().parents[3]
+
+
+def self_alert(status="firing") -> dict:
+    return {
+        "receiver": "aether-guard-humans",
+        "status": status,
+        "alerts": [{
+            "status": status,
+            "labels": {
+                "alertname": "AetherGuardInvestigationFallback", "severity": "warning",
+                "component": "aether-guard-agent", "from_path": "rag_investigation",
+                "to_path": "single_call_llm", "reason": "import_error",
+                "instance": "agent:8082",
+            },
+            "annotations": {"summary": "Agent is running on a fallback path"},
+        }],
+    }
+
+
+@pytest.fixture
+def client(monkeypatch):
+    listener.alert_queue.clear()
+    monkeypatch.setattr(listener, "TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setattr(listener, "TELEGRAM_CHAT_ID", "42")
+    return TestClient(listener.app)
+
+
+def test_delivers_to_telegram_and_never_enqueues(client, monkeypatch):
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(listener, "send_telegram_message", send)
+
+    resp = client.post("/notify/humans", json=self_alert())
+
+    assert resp.status_code == 200
+    assert listener.alert_queue == []  # never reaches the agent
+    message, token, chat = send.call_args.args
+    assert (token, chat) == ("123:abc", "42")
+    assert send.call_args.kwargs["parse_mode"] is None  # label underscores break Markdown
+    assert "AetherGuardInvestigationFallback" in message
+    assert "reason=import_error" in message
+    assert "instance=" not in message  # only the curated labels are shown
+
+
+def test_unconfigured_returns_503_so_alertmanager_counts_a_failure(client, monkeypatch):
+    monkeypatch.setattr(listener, "TELEGRAM_CHAT_ID", "")
+    send = AsyncMock()
+    monkeypatch.setattr(listener, "send_telegram_message", send)
+
+    resp = client.post("/notify/humans", json=self_alert())
+
+    assert resp.status_code == 503
+    send.assert_not_called()
+    assert listener.alert_queue == []
+
+
+def test_delivery_failure_returns_503(client, monkeypatch):
+    monkeypatch.setattr(listener, "send_telegram_message", AsyncMock(return_value=False))
+    assert client.post("/notify/humans", json=self_alert()).status_code == 503
+
+
+def test_message_is_bounded():
+    payload = self_alert()
+    payload["alerts"] = payload["alerts"] * 25
+    text = listener.format_human_notification(payload)
+    assert "25 alerts" in text
+    assert "and 15 more" in text
+
+
+@pytest.mark.asyncio
+async def test_telegram_error_log_never_contains_the_bot_token(monkeypatch, caplog):
+    request = httpx.Request("POST", "https://api.telegram.org/botSECRET-TOKEN/sendMessage")
+    response = httpx.Response(400, request=request)
+
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.post = AsyncMock(return_value=response)
+    monkeypatch.setattr(alert_summary.httpx, "AsyncClient", MagicMock(return_value=client))
+
+    ok = await alert_summary.send_telegram_message("hi", "SECRET-TOKEN", "42", parse_mode=None)
+
+    assert ok is False
+    assert "SECRET-TOKEN" not in caplog.text
+    assert "parse_mode" not in client.post.call_args.kwargs["json"]
+
+
+@pytest.mark.parametrize("config", ["alertmanager.yml", "alertmanager-direct-webhook.yml"])
+def test_self_alerts_route_to_humans_endpoint_not_the_agent(config):
+    cfg = yaml.safe_load((REPO / "infra" / "alertmanager" / config).read_text())
+    first = cfg["route"]["routes"][0]
+    assert first["matchers"] == ['component="aether-guard-agent"']
+    assert first["receiver"] == "aether-guard-humans"
+    assert first.get("continue", False) is False
+
+    humans = next(r for r in cfg["receivers"] if r["name"] == "aether-guard-humans")
+    urls = [w["url"] for w in humans.get("webhook_configs", [])]
+    assert urls == ["http://listener:8081/notify/humans"]

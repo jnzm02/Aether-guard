@@ -627,8 +627,11 @@ logs at ERROR with a traceback, and records the fallback on the incident report
 (`rca_method`, `investigation_fallbacks`). The Prometheus alert
 `AetherGuardInvestigationFallback` fires when the fallback rate stays above zero for
 15 minutes. It carries `component="aether-guard-agent"` and routes to the
-`aether-guard-humans` receiver, never back to the agent's own webhook. No notifier
-is attached to that receiver yet; wire one up (Slack, email) for your environment.
+`aether-guard-humans` receiver, never back to the agent. That receiver calls the
+listener's `POST /notify/humans`, which forwards a plain-text summary to Telegram
+(`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) and never queues the alert for the agent.
+If Telegram is not configured or delivery fails, the endpoint returns 503, so the
+failure shows up in Alertmanager (`alertmanager_notifications_failed_total`).
 
 The impact of the tools on RCA accuracy **has not been measured yet**. Replaying
 recorded incidents can't evaluate them, because the tools read live state. That needs
