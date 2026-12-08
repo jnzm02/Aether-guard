@@ -83,6 +83,13 @@ data:
           - targets: ["target-service:8080"]
         metrics_path: /metrics
 
+      # Kubernetes object state (HPA replicas/conditions, pod phase) — the only
+      # way to observe the autoscaler. See kube-state-metrics.yaml.
+      - job_name: "kube-state-metrics"
+        honor_labels: true   # keep namespace/pod/horizontalpodautoscaler labels from KSM
+        static_configs:
+          - targets: ["kube-state-metrics:8080"]
+
       - job_name: "kubernetes-pods"
         kubernetes_sd_configs:
           - role: pod

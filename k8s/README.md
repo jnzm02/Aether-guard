@@ -7,6 +7,10 @@ Production-grade Kubernetes deployment for all 6 Aether-Guard components.
 - `kubectl` ≥ 1.28
 - A running cluster: [minikube](https://minikube.sigs.k8s.io/) or [kind](https://kind.sigs.k8s.io/)
 - Images built locally (or pushed to a registry — see [Image Registry](#image-registry))
+- **metrics-server**, or the HPA never scales: it shows `<unknown>/70%` with
+  condition `ScalingActive=False`. minikube: `minikube addons enable metrics-server`.
+  kind: `scripts/kind-metrics-server.sh` (adds `--kubelet-insecure-tls`, kind only).
+  Managed clusters (EKS etc.) often need it installed as well.
 
 ## Quick Start (minikube)
 
@@ -65,6 +69,7 @@ minikube service agent       -n aether-guard  # :30082
 | `listener.yaml` | Deployment (2 replicas) + ClusterIP |
 | `agent.yaml` | Secret template + PVC (1 Gi) + Deployment + NodePort |
 | `grafana.yaml` | ConfigMap (provisioning) + PVC (1 Gi) + Deployment + NodePort |
+| `kube-state-metrics.yaml` | Read-only object-state exporter (HPA replicas/conditions, pod phase), namespaced Role, scraped by Prometheus — how Aether-Guard sees the autoscaler |
 | `kustomization.yaml` | Kustomize root — applies all resources |
 
 ## NodePort Mapping

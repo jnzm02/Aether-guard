@@ -12,6 +12,7 @@ resources:
   - listener.yaml
   - agent.yaml
   - grafana.yaml
+  - kube-state-metrics.yaml
 
 # Image tags — override for each environment:
 #   kustomize edit set image aether-guard/target-service:v1.2.3
