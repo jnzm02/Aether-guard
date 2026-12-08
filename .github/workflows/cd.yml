@@ -203,6 +203,11 @@ jobs:
           # this to false to enable live remediation.
           DRY_RUN=true
           POLL_INTERVAL=10
+          # Listener → Telegram: daily alert summary and alerts about the agent
+          # itself (AetherGuardInvestigationFallback via /notify/humans). Without
+          # these, /notify/humans returns 503 and nobody is told.
+          TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}
           DOCKER_REGISTRY=${{ secrets.DOCKER_REGISTRY }}
           DOCKER_REGISTRY_USERNAME=${{ secrets.DOCKER_REGISTRY_USERNAME }}
           DOCKER_REGISTRY_PASSWORD=${{ secrets.DOCKER_REGISTRY_PASSWORD }}
