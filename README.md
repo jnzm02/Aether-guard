@@ -603,6 +603,17 @@ The V2 remediation pipeline has **six independent safety mechanisms**:
 Plus:
 - **Cooldown** — 5-minute per-container cooldown (Redis-backed, prevents remediation storms)
 - **Dry-run mode** — `DRY_RUN=true` logs actions without executing any Docker calls
+
+> **Remediation needs Docker access, and the default deployments don't give the agent any.**
+> In `infra/docker-compose.yml` and `k8s/`, only the **listener** mounts the Docker
+> socket (it reads container logs). The agent has no socket, so it logs
+> "Docker socket unavailable … actions will be simulated" and every RESTART/SCALE/ROLLBACK
+> is simulated, whatever `DRY_RUN` says. The CD pipeline also writes `DRY_RUN=true`
+> for production. Enabling real remediation is a deliberate decision. A Docker socket
+> is effectively root on the host, so prefer a socket proxy that only allows the
+> calls remediation needs over mounting `/var/run/docker.sock` directly. For the same
+> reason, the agent-side `search_logs` and `recent_changes` investigation tools return
+> errors unless the agent gets (read-only) Docker access.
 - **Blast radius limits** — LOW=1 pod, MEDIUM=3 pods, HIGH=5 pods, CRITICAL=unlimited
 
 ### Investigation tools and fallback visibility
@@ -766,7 +777,7 @@ Each runbook: thresholds → mitigation commands → PromQL investigation → es
 | **AI RCA engine (V2)** | **Hybrid: Rule Engine + LLM (Claude or OpenAI) + LangGraph RAG** |
 | **Policy & Safety (V2)** | **Policy matrix + Verification + Auto-rollback** |
 | **State Management (V2)** | **Redis 7-alpine (distributed cooldown)** |
-| Remediation | Docker SDK (`docker restart`, `docker update`) |
+| Remediation | Docker SDK (`docker restart`, `docker update`); simulated unless the agent has Docker access |
 | Orchestration | Docker Compose + **Kubernetes** (Kustomize, HPA) |
 | CI/CD | GitHub Actions (6 jobs) + Automated deployment |
 
