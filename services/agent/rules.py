@@ -64,6 +64,54 @@ HEAP_LEAK_SLOPE_THRESHOLD = float(
     os.getenv("HEAP_LEAK_SLOPE_THRESHOLD", "166666.67")  # 10 MB/min = 166666.67 bytes/sec
 )
 
+# ScaleOutWithoutLoad: per-pod heap growth that counts as a leak (bytes/sec).
+# Lower than HEAP_LEAK_SLOPE_THRESHOLD: autoscaled pods are small (the k8s
+# target-service limit is 128Mi), so a 1 MB/min leak is already fatal.
+SCALE_OUT_HEAP_SLOPE_THRESHOLD = float(
+    os.getenv("SCALE_OUT_HEAP_SLOPE_THRESHOLD", "16666.67")  # 1 MB/min
+)
+
+# Autoscaler alerts (k8s/rules/autoscaler_alerts.yml) that describe a platform
+# problem: the alert itself is the diagnosis, and no agent action fixes it.
+_AUTOSCALER_ALERTS = {
+    "AutoscalerAtMax": (
+        RootCauseCategory.CAPACITY_LIMIT, 0.95,
+        "The autoscaler has been at maxReplicas for 10 minutes and still wants more, so extra "
+        "load is unserved. RESTART would drop a serving pod and SCALE would fight the HPA. "
+        "A human must raise maxReplicas or reduce per-pod cost.",
+    ),
+    "ScaledPodsPending": (
+        RootCauseCategory.CAPACITY_LIMIT, 0.95,
+        "Pods have been Pending for 5 minutes in a namespace with an autoscaler: the cluster has "
+        "no room for the scale-up (CPU/memory, node selector or taint). This is cluster "
+        "capacity, not the service; a human must add nodes or adjust requests.",
+    ),
+    "AutoscalerUnableToScale": (
+        RootCauseCategory.AUTOSCALER_MISCONFIGURED, 0.95,
+        "The HPA reports it cannot scale (ScalingActive or AbleToScale is false): usually "
+        "metrics-server missing, the target metric absent, or RBAC. Restarting the service "
+        "does not help; a human must fix the autoscaler.",
+    ),
+    "AutoscalerFlapping": (
+        RootCauseCategory.AUTOSCALER_MISCONFIGURED, 0.90,
+        "The desired replica count keeps reversing direction, so pods churn. The fix is the "
+        "HPA's stabilization window or target, which the agent cannot change.",
+    ),
+}
+
+
+def _promql_label_value(value: str) -> str:
+    """Escape a label value for a PromQL string literal."""
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _per_pod_max(expr: str) -> str:
+    """max over pods of a per-process signal (JVM templates sum heap pools → sum by pod)."""
+    if expr.startswith("sum("):
+        return f"max(sum by (pod) ({expr[4:]})"
+    return f"max({expr})"
+
+
 # JVM GC-pressure threshold (mean GC pause over 5m, seconds). JVM-only pattern;
 # 0.1s (100ms) mean pause indicates sustained heap pressure.
 GC_PAUSE_MEAN_THRESHOLD = float(os.getenv("GC_PAUSE_MEAN_THRESHOLD", "0.1"))
@@ -153,6 +201,16 @@ class RuleEngine:
 
         alert_name = alert.get("labels", {}).get("alertname", "")
 
+        # ── Autoscaler alerts: the alert names the problem exactly ───────────────
+        rule = self._check_autoscaler_platform(alert, metrics)
+        if rule:
+            return rule
+
+        if alert_name == "ScaleOutWithoutLoad":
+            # Only the per-pod trend decides; nothing below applies to this
+            # alert's signal (replicas vs traffic), so ambiguity goes to the LLM.
+            return await self._check_scale_out_without_load(alert)
+
         # ── High-confidence rules (exact patterns, all synchronous) ──────────────
         rule = self._check_oom_kill(alert, logs)
         if rule:
@@ -201,6 +259,145 @@ class RuleEngine:
         # No rule matched → ambiguous, needs LLM
         log.info("No rule matched for alert %s — escalating to LLM", alert_name)
         return None
+
+    # ===== Autoscaler (Kubernetes) =====
+
+    def _check_autoscaler_platform(
+        self, alert: dict, metrics: dict[str, Optional[float]],
+    ) -> Optional[RuleMatch]:
+        """
+        Classify the platform autoscaler alerts. Their Prometheus rules already did
+        the diagnosis, so the match is the alert itself; the action is IGNORE and
+        escalation.py notifies a human (HUMAN_ONLY_ROOT_CAUSES).
+        """
+        labels = alert.get("labels", {}) or {}
+        spec = _AUTOSCALER_ALERTS.get(labels.get("alertname", ""))
+        if spec is None:
+            return None
+        root_cause, confidence, reasoning = spec
+
+        target = labels.get("horizontalpodautoscaler") or labels.get("service") or "?"
+        evidence = [f"Alert {labels['alertname']} on {labels.get('namespace', '?')}/{target}"]
+        if labels.get("condition"):
+            evidence.append(f"HPA condition {labels['condition']}=false")
+        error_rate = metrics.get("error_rate_5m")
+        latency = metrics.get("latency_p99_5m")
+        if error_rate is not None:
+            evidence.append(f"Error rate: {error_rate:.2%}")
+        if latency is not None:
+            evidence.append(f"P99 latency: {latency:.2f}s")
+
+        return RuleMatch(
+            matched=True,
+            rule_name=re.sub(r"(?<!^)(?=[A-Z])", "_", labels["alertname"]).upper(),  # AUTOSCALER_AT_MAX
+            root_cause=root_cause,
+            confidence=confidence,
+            evidence=evidence,
+            recommended_action="IGNORE",
+            reasoning=reasoning,
+        )
+
+    async def _check_scale_out_without_load(self, alert: dict) -> Optional[RuleMatch]:
+        """
+        ScaleOutWithoutLoad: replicas rose while traffic did not, so each request
+        costs more. If the oldest pods' goroutines or heap keep climbing, a leak is
+        being hidden by scaling → RESTART (the leak's own policy applies). Anything
+        else (CPU spin, GC, a bad deploy) is left to the LLM.
+
+        Per pod, not per service: total memory always rises when pods are added.
+        """
+        from trend_analysis import TrendClassifier
+
+        labels = alert.get("labels", {}) or {}
+        namespace, app = labels.get("namespace"), labels.get("app") or labels.get("service")
+        if not namespace or not app:
+            return None
+        selector = (f'namespace="{_promql_label_value(namespace)}", '
+                    f'app="{_promql_label_value(app)}"')
+
+        # A RESTART takes a pod out of service. Only with headroom: at maxReplicas
+        # it cuts capacity that is already short, so a human decides.
+        hpa = labels.get("horizontalpodautoscaler") or app
+        try:
+            at_max = await self._hpa_at_max(namespace, hpa)
+        except Exception as exc:
+            fallbacks.record_fallback("scale_out_headroom", "llm", exc)
+            return None
+        if at_max:
+            return RuleMatch(
+                matched=True,
+                rule_name="SCALE_OUT_AT_MAX",
+                root_cause=RootCauseCategory.CAPACITY_LIMIT,
+                confidence=0.90,
+                evidence=[f"Replicas rose without more traffic ({namespace}/{app})",
+                          f"HPA {hpa} is at maxReplicas: no headroom for a restart"],
+                recommended_action="IGNORE",
+                reasoning=(
+                    "The autoscaler scaled out without more traffic (a leak or regression is "
+                    "likely) and is now at maxReplicas. Restarting a pod would cut capacity that "
+                    "is already exhausted, so a human must decide: raise maxReplicas temporarily, "
+                    "then restart or roll back."
+                ),
+            )
+
+        checks = (
+            ("goroutine_count", GOROUTINE_LEAK_SLOPE_THRESHOLD, RootCauseCategory.GOROUTINE_LEAK,
+             "goroutines/threads", lambda v: f"{v:.0f}", lambda s: f"{s * 60:.1f}/min"),
+            ("heap_alloc_bytes", SCALE_OUT_HEAP_SLOPE_THRESHOLD, RootCauseCategory.MEMORY_LEAK,
+             "heap", lambda v: f"{v / 1e6:.0f} MB", lambda s: f"{s * 60 / 1e6:.2f} MB/min"),
+        )
+        classifier = TrendClassifier()
+        for signal, threshold, root_cause, what, fmt, fmt_slope in checks:
+            expr = profile_expr(signal, MONITORED_JOB, selector=selector)
+            if expr is None:
+                continue
+            try:
+                trend = await classifier.analyze_metric(
+                    metric_expr=_per_pod_max(expr), slope_threshold=threshold,
+                    window_minutes=30, step_seconds=60,
+                )
+            except Exception as exc:
+                fallbacks.record_fallback("scale_out_trend", "llm", exc, detail=signal)
+                return None
+            if not trend.is_rising:
+                continue
+            evidence = [
+                f"Replicas rose over 30m while request rate stayed flat ({namespace}/{app})",
+                f"Per-pod {what} rising {fmt(trend.start_value)} → {fmt(trend.end_value)} "
+                f"({fmt_slope(trend.slope)}, R² {trend.confidence:.2f})",
+            ]
+            return RuleMatch(
+                matched=True,
+                rule_name="SCALE_OUT_LEAK",
+                root_cause=root_cause,
+                confidence=0.88,
+                evidence=evidence,
+                recommended_action="RESTART",
+                reasoning=(
+                    f"The autoscaler added pods without more traffic, and per-pod {what} keeps "
+                    f"climbing ({fmt_slope(trend.slope)}): a leak is being hidden by scaling. "
+                    "RESTART clears it; the code still needs a fix, or the HPA will scale out again."
+                ),
+            )
+        return None
+
+    async def _hpa_at_max(self, namespace: str, hpa: str) -> bool:
+        """True if the HPA runs maxReplicas now. Raises when Prometheus can't answer."""
+        import httpx
+        from trend_analysis import TrendClassifier
+
+        sel = (f'namespace="{_promql_label_value(namespace)}", '
+               f'horizontalpodautoscaler="{_promql_label_value(hpa)}"')
+        query = (f"kube_horizontalpodautoscaler_status_current_replicas{{{sel}}} >= on (namespace, horizontalpodautoscaler) "
+                 f"kube_horizontalpodautoscaler_spec_max_replicas{{{sel}}}")
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{TrendClassifier().prometheus_url}/api/v1/query",
+                                    params={"query": query})
+            resp.raise_for_status()
+            body = resp.json()
+        if body.get("status") != "success":
+            raise RuntimeError(f"Prometheus query failed: {body.get('error', 'unknown')}")
+        return bool(body.get("data", {}).get("result"))
 
     # ===== High-Confidence Rules (≥0.90) =====
 

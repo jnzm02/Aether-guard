@@ -27,8 +27,16 @@ data:
         - matchers: ['component="aether-guard-agent"']
           receiver: aether-guard-humans
           continue: false
-        # Autoscaler alerts (k8s/rules/autoscaler_alerts.yml): the agent cannot
-        # change an HPA, so these go to a human until it can triage them.
+        # ScaleOutWithoutLoad is the one autoscaler alert the agent can act on: it
+        # checks per-pod goroutine/heap trends and RESTARTs a leak that scaling hides.
+        - matchers: ['alertname="ScaleOutWithoutLoad"']
+          receiver: aether-guard-listener
+          group_by: [alertname, namespace, service]
+          continue: false
+        # Other autoscaler alerts (k8s/rules/autoscaler_alerts.yml) are platform
+        # problems no agent action fixes (capacity, broken HPA): straight to a human.
+        # (If one still reaches the agent, its rules classify it as capacity_limit /
+        # autoscaler_misconfigured → IGNORE + escalate.)
         - matchers: ['category="autoscaler"']
           receiver: aether-guard-humans
           group_by: [alertname, namespace, service]

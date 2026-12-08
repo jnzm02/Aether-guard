@@ -163,6 +163,7 @@ jobs:
           test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=AutoscalerAtMax category=autoscaler severity=warning)" = "aether-guard-humans"
           test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=AetherGuardInvestigationFallback component=aether-guard-agent severity=warning)" = "aether-guard-humans"
           test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=SLOErrorBudgetBurnCritical severity=critical)" = "aether-guard-listener"
+          test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=ScaleOutWithoutLoad category=autoscaler severity=warning)" = "aether-guard-listener"
 
   # ── 5. Docker: build all images ─────────────────────────────────────────────
   docker-build:

@@ -96,6 +96,13 @@ class FakeClient:
     (base(action="IGNORE", rca_method="self-alert-skipped",
           remediation={"executed": False, "outcome": "no_op"}), None),
     (base(remediation={"executed": False, "outcome": "skipped", "reason": "cooldown"}), None),
+    # Platform root causes: a human must act even when the diagnosis is certain
+    (base(action="IGNORE", root_cause="capacity_limit", confidence=0.95,
+          remediation={"executed": False, "outcome": "no_op"}), "requires_human"),
+    (base(action="IGNORE", root_cause="autoscaler_misconfigured", confidence=0.95,
+          remediation={"executed": False, "outcome": "dry_run"}), "requires_human"),
+    (base(action="IGNORE", root_cause="capacity_limit", policy_blocked=True,
+          remediation={"executed": False, "outcome": "no_op"}), "policy_blocked"),  # LLM wanted to act
 ])
 def test_escalation_reason(analysis, expected):
     assert escalation.escalation_reason(analysis, confidence_threshold=0.6) == expected
@@ -104,7 +111,7 @@ def test_escalation_reason(analysis, expected):
 def test_every_reason_is_in_the_fixed_label_set():
     for r in ("rolled_back", "verification_failed", "unapproved_high_risk_action",
               "remediation_failed", "policy_blocked", "analysis_failed",
-              "dry_run_recommendation", "low_confidence"):
+              "dry_run_recommendation", "low_confidence", "requires_human"):
         assert r in escalation.REASONS
 
 
