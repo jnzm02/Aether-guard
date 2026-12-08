@@ -10,7 +10,7 @@
 ![LLM](https://img.shields.io/badge/LLM-Claude_|_OpenAI-8A2BE2)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker)
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-Ready-326CE5?logo=kubernetes)
-![Tests](https://img.shields.io/badge/Python_tests-465_passing-brightgreen)
+![Tests](https://img.shields.io/badge/Python_tests-473_passing-brightgreen)
 
 ---
 
@@ -38,7 +38,7 @@
 | **Reliability** | Fails if Claude API down | **Works offline** (rules layer) |
 | **Observability** | Basic logging | **Full telemetry** (rca_method tracking) |
 | **Multi-Agent** | In-memory state | **Redis-backed** (distributed safe) |
-| **Tests** | 81 tests | **465 Python tests** (agent 451 + listener 14) + Go |
+| **Tests** | 81 tests | **473 Python tests** (agent 452 + listener 21) + Go |
 | **Verification** | None | **Auto-rollback** if metrics don't improve |
 | **Incident Storage** | None | **Postgres + Redis** (queryable analytics) |
 | **Trust Metrics** | None | **Override tracking** (human feedback loop) |
@@ -216,7 +216,7 @@ aether-guard/
 │   ├── listener/                # Python alert enrichment service
 │   │   ├── listener.py          # FastAPI webhook + Prometheus + Docker log fetch
 │   │   ├── alert_summary.py    # Daily Telegram summaries
-│   │   └── tests/               # 14 pytest unit tests
+│   │   └── tests/               # 21 pytest unit tests
 │   ├── event-tracker/          # Priority 9: Real-traffic validation (Go)
 │   │   ├── cmd/server/main.go  # HTTP server + background poller
 │   │   ├── internal/
@@ -256,7 +256,7 @@ aether-guard/
 │       ├── metric_profiles.py   # Runtime metric profiles (Go, JVM)
 │       ├── tracing.py           # OpenTelemetry setup
 │       │
-│       └── tests/               # 🧪 452 pytest tests (451 pass, 1 skipped)
+│       └── tests/               # 🧪 453 pytest tests (452 pass, 1 skipped)
 │
 ├── infra/
 │   ├── docker-compose.yml       # Full 7-service stack (+ Redis)
@@ -635,14 +635,16 @@ If Telegram is not configured or delivery fails, the endpoint returns 503, so th
 failure shows up in Alertmanager (`alertmanager_notifications_failed_total`).
 
 The impact of the tools on RCA accuracy **has not been measured yet**. Replaying
-recorded incidents can't evaluate them, because the tools read live state. That needs
-live chaos runs with the flag off and on. Details: [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md).
+recorded incidents can't evaluate them, because the tools read live state. Instead,
+`scripts/eval_investigation_tools.py` runs live chaos scenarios against the compose
+stack and compares tools off vs on for each one (see the script header for the
+`docker run` line). It makes real LLM calls. Details: [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md).
 
 ---
 
 ## Testing
 
-Python: 452 agent tests (451 pass, 1 skipped) and 14 listener tests. Go: unit tests for
+Python: 453 agent tests (452 pass, 1 skipped) and 21 listener tests. Go: unit tests for
 `target-service`, `event-tracker` and `sdk`. All of them run in CI.
 
 ```bash
