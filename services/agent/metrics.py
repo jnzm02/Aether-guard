@@ -62,6 +62,19 @@ investigation_fallback_total = Counter(
     labelnames=["from_path", "to_path", "reason"],
 )
 
+# Incidents handed back to a human, and whether the human was actually told.
+# reason: escalation.REASONS (fixed set); result: sent | deduplicated | failed | disabled
+escalations_total = Counter(
+    "aether_guard_escalations_total",
+    "Incidents the agent escalated to a human, by reason and notification result",
+    labelnames=["reason", "result"],
+)
+
+
+def record_escalation(reason: str, result: str) -> None:
+    escalations_total.labels(reason=reason, result=result).inc()
+
+
 # ── Metric Population Functions ───────────────────────────────────────────────
 
 def record_incident(matched_pattern: str, outcome: str) -> None:
