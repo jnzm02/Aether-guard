@@ -1,0 +1,241 @@
+# promtool unit tests for k8s/rules/autoscaler_alerts.yml
+#   promtool test rules k8s/rules/tests/autoscaler_alerts_test.yml
+# Each alert has a firing case and at least one case that must stay quiet.
+rule_files:
+- ../autoscaler_alerts.yml
+evaluation_interval: 1m
+tests:
+- name: AutoscalerAtMax fires after 10m at max
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_current_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 10x20
+  - series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 10x20
+  - series: kube_horizontalpodautoscaler_spec_max_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 10x20
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: AutoscalerAtMax
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: AutoscalerAtMax
+    exp_alerts:
+    - exp_labels:
+        namespace: aether-guard
+        horizontalpodautoscaler: target-service
+        severity: warning
+        category: autoscaler
+        service: target-service
+      exp_annotations:
+        summary: HPA aether-guard/target-service has been at maxReplicas for 10m
+        description: The autoscaler wants at least maxReplicas and is already running them, so any further load is unserved.
+          Check the SLO alerts for this service; if they are burning, raise maxReplicas or reduce per-pod cost.
+- name: AutoscalerAtMax quiet when scaling back down
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_current_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 10x20
+  - series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 8x20
+  - series: kube_horizontalpodautoscaler_spec_max_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 10x20
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: AutoscalerAtMax
+    exp_alerts: []
+- name: AutoscalerUnableToScale fires on ScalingActive=false
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_condition{namespace="aether-guard", horizontalpodautoscaler="target-service",
+      condition="ScalingActive", status="false"}
+    values: 1x20
+  - series: kube_horizontalpodautoscaler_status_current_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 2x20
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: AutoscalerUnableToScale
+    exp_alerts:
+    - exp_labels:
+        namespace: aether-guard
+        horizontalpodautoscaler: target-service
+        condition: ScalingActive
+        status: 'false'
+        severity: warning
+        category: autoscaler
+        service: target-service
+      exp_annotations:
+        summary: HPA aether-guard/target-service cannot scale (ScalingActive=false)
+        description: 'The autoscaler is not working, so the service will not scale under load. Run `kubectl describe hpa target-service
+          -n aether-guard` and check metrics-server (`kubectl top pods`). This is a configuration problem: restarting the
+          service does not help.'
+- name: AutoscalerUnableToScale quiet when scaled to zero (KEDA idle)
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_condition{namespace="aether-guard", horizontalpodautoscaler="target-service",
+      condition="ScalingActive", status="false"}
+    values: 1x20
+  - series: kube_horizontalpodautoscaler_status_current_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: '0x20'
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: AutoscalerUnableToScale
+    exp_alerts: []
+- name: AutoscalerFlapping fires on oscillation
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 2 2 2 4 4 4 2 2 2 4 4 4 2 2 2 4 4 4 2 2 2 4 4 4 2 2 2 4 4 4 2 2 2 4 4 4 2 2 2 4 4 4 2 2 2 4 4 4 2 2 2 4 4 4 2
+      2 2 4 4 4 2
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: AutoscalerFlapping
+    exp_alerts:
+    - exp_labels:
+        namespace: aether-guard
+        horizontalpodautoscaler: target-service
+        severity: warning
+        category: autoscaler
+        service: target-service
+      exp_annotations:
+        summary: HPA aether-guard/target-service is flapping
+        description: The desired replica count keeps reversing direction. Pods are created and destroyed repeatedly (cold
+          starts, connection churn). Increase the scale-down stabilization window or move the target away from the metric's
+          normal range.
+- name: AutoscalerFlapping quiet on a single scale-up/scale-down burst
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 2 2 2 2 2 4 6 8 10 10 10 10 10 10 10 10 10 10 9 9 8 8 7 7 6 6 5 5 4 4 3 3 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+      2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+  - eval_time: 25m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+  - eval_time: 35m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+  - eval_time: 50m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+- name: AutoscalerFlapping quiet on a slow ramp
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 2+0.2x60
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+- name: ScaleOutWithoutLoad fires when replicas rise with flat traffic
+  interval: 1m
+  input_series:
+  - &id001
+    series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 2x40 4x30
+  - series: aether_guard_http_requests_total{job="kubernetes-pods", namespace="aether-guard", app="target-service", pod="target-service-abc"}
+    values: 0+60x70
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: ScaleOutWithoutLoad
+    exp_alerts: []
+  - eval_time: 55m
+    alertname: ScaleOutWithoutLoad
+    exp_alerts:
+    - exp_labels:
+        namespace: aether-guard
+        horizontalpodautoscaler: target-service
+        app: target-service
+        severity: warning
+        category: autoscaler
+        service: target-service
+      exp_annotations:
+        summary: aether-guard/target-service scaled out without more traffic
+        description: 'Replicas went up over the last 30 minutes but request rate did not, so each request now costs more.
+          Look for a memory or goroutine/thread leak, GC pressure, or a recent deploy before raising limits: more pods only
+          hide it.'
+- name: ScaleOutWithoutLoad quiet when traffic grew
+  interval: 1m
+  input_series:
+  - *id001
+  - series: aether_guard_http_requests_total{job="kubernetes-pods", namespace="aether-guard", app="target-service", pod="target-service-abc"}
+    values: 0+60x40 2580+180x29
+  alert_rule_test:
+  - eval_time: 55m
+    alertname: ScaleOutWithoutLoad
+    exp_alerts: []
+- name: ScaledPodsPending fires in a namespace with an HPA
+  interval: 1m
+  input_series:
+  - &id002
+    series: kube_pod_status_phase{namespace="aether-guard", pod="target-service-xyz", phase="Pending"}
+    values: 1x15
+  - series: kube_horizontalpodautoscaler_spec_max_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 10x15
+  alert_rule_test:
+  - eval_time: 7m
+    alertname: ScaledPodsPending
+    exp_alerts:
+    - exp_labels:
+        namespace: aether-guard
+        severity: warning
+        category: autoscaler
+      exp_annotations:
+        summary: 1 pod(s) Pending for 5m in aether-guard (namespace has an autoscaler)
+        description: 'Pods cannot be scheduled, so a scale-up is not taking effect. Usually the cluster is out of CPU/memory
+          or a node selector/taint does not match: `kubectl get events -n aether-guard --field-selector reason=FailedScheduling`.
+          This is a cluster capacity problem, not a service problem.'
+- name: ScaledPodsPending quiet without an autoscaler in the namespace
+  interval: 1m
+  input_series:
+  - *id002
+  alert_rule_test:
+  - eval_time: 7m
+    alertname: ScaledPodsPending
+    exp_alerts: []
+- name: AutoscalerUnableToScale quiet for a healthy HPA (KSM emits every status)
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_condition{namespace="aether-guard", horizontalpodautoscaler="target-service",
+      condition="ScalingActive", status="true"}
+    values: 1x20
+  - series: kube_horizontalpodautoscaler_status_condition{namespace="aether-guard", horizontalpodautoscaler="target-service",
+      condition="ScalingActive", status="false"}
+    values: '0x20'
+  - series: kube_horizontalpodautoscaler_status_condition{namespace="aether-guard", horizontalpodautoscaler="target-service",
+      condition="ScalingActive", status="unknown"}
+    values: '0x20'
+  - series: kube_horizontalpodautoscaler_status_current_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 2x20
+  alert_rule_test:
+  - eval_time: 12m
+    alertname: AutoscalerUnableToScale
+    exp_alerts: []
+- name: AutoscalerFlapping quiet when the older half only scaled down, recent half oscillates
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 22 21 21 20 20 19 19 18 18 17 17 16 16 15 15 14 14 13 13 12 12 11 11 10 10 9 9 8 8 7 7 6 6 8 8 8 6 6 6 8 8 8 6
+      6 6 8
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: AutoscalerFlapping
+    exp_alerts: []
+- name: AutoscalerFlapping quiet when the older half only scaled up, recent half oscillates
+  interval: 1m
+  input_series:
+  - series: kube_horizontalpodautoscaler_status_desired_replicas{namespace="aether-guard", horizontalpodautoscaler="target-service"}
+    values: 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 3 3 3 4 4 4 5 5 5 6 6 6 6 6 6 8 8 8 6 6 6 8 8 8 6 6 6 8
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: AutoscalerFlapping
+    exp_alerts: []

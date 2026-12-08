@@ -44,6 +44,23 @@ spec:
               value: "target-service"
             - name: MAX_QUEUE_SIZE
               value: "500"
+            # Human notifications (/notify/humans → Telegram) for autoscaler and
+            # agent self-monitoring alerts. Optional: without the secret the
+            # endpoint answers 503 and Alertmanager records the failed notification.
+            #   kubectl -n aether-guard create secret generic listener-secrets \
+            #     --from-literal=TELEGRAM_BOT_TOKEN=... --from-literal=TELEGRAM_CHAT_ID=...
+            - name: TELEGRAM_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: listener-secrets
+                  key: TELEGRAM_BOT_TOKEN
+                  optional: true
+            - name: TELEGRAM_CHAT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: listener-secrets
+                  key: TELEGRAM_CHAT_ID
+                  optional: true
           resources:
             requests:
               cpu:    50m
