@@ -165,7 +165,7 @@ _incident_recorder = None
 
 try:
     from rules import RuleEngine
-    from policy import check_policy
+    from policy import auto_rollback_decision, check_policy
     from verification import VerificationEngine
     V2_ENABLED = True
     _rule_engine = RuleEngine()
@@ -864,6 +864,7 @@ async def _process_single_alert(alert: dict[str, Any], source: str = "poll") -> 
                                 metrics_before=metrics_before,
                                 alert_type=alert_type,
                                 wait_seconds=120,
+                                root_cause=analysis.get("root_cause"),
                             )
 
                             verification_span.set_attribute("verification.success", verification.success)
@@ -878,21 +879,44 @@ async def _process_single_alert(alert: dict[str, Any], source: str = "poll") -> 
                                 "metrics_before": {
                                     "error_rate": metrics_before.error_rate_5m,
                                     "p99_latency": metrics_before.latency_p99_5m,
+                                    "heap_bytes": metrics_before.heap_bytes,
+                                    "goroutines": metrics_before.goroutines,
                                 },
                                 "metrics_after": {
                                     "error_rate": verification.metrics_after.error_rate_5m,
                                     "p99_latency": verification.metrics_after.latency_p99_5m,
+                                    "heap_bytes": verification.metrics_after.heap_bytes,
+                                    "goroutines": verification.metrics_after.goroutines,
                                 },
                             }
 
                             if verification.should_rollback:
-                                log.error(
-                                    "❌ Verification failed: %s — executing auto-rollback",
-                                    verification.reason,
+                                # A rollback ships different code: same policy as a
+                                # forward ROLLBACK, and never without approval.
+                                rollback_policy = auto_rollback_decision(
+                                    (alert.get("labels") or {}).get("severity", "warning"),
+                                    analysis.get("root_cause", "unknown"),
                                 )
-                                rollback_result = execute_action("ROLLBACK", analysis)
-                                analysis["auto_rollback"] = rollback_result.as_dict()
-                                log.info("🔄 Auto-rollback executed: %s", rollback_result.outcome)
+                                if rollback_policy.allowed:
+                                    log.error(
+                                        "❌ Verification failed: %s — attempting auto-rollback",
+                                        verification.reason,
+                                    )
+                                    rollback_result = execute_action("ROLLBACK", analysis)
+                                    analysis["auto_rollback"] = {
+                                        **rollback_result.as_dict(), "policy": rollback_policy.reason}
+                                    log.info("🔄 Auto-rollback: %s (executed=%s)",
+                                             rollback_result.outcome, rollback_result.executed)
+                                else:
+                                    log.error(
+                                        "❌ Verification failed: %s — auto-rollback NOT allowed (%s); "
+                                        "escalating to a human",
+                                        verification.reason, rollback_policy.reason,
+                                    )
+                                    analysis["auto_rollback"] = {
+                                        "action": "ROLLBACK", "executed": False, "outcome": "blocked",
+                                        "reason": rollback_policy.reason,
+                                    }
                             else:
                                 log.info("✅ Verification successful: %s", verification.reason)
 

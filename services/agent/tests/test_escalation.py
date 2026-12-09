@@ -69,7 +69,7 @@ class FakeClient:
     (base(), None),  # acted and succeeded
     (base(action="IGNORE", confidence=0.9,
           remediation={"executed": False, "outcome": "no_op"}), None),  # confident IGNORE
-    (base(auto_rollback={"outcome": "success"}), "rolled_back"),
+    (base(auto_rollback={"outcome": "success", "executed": True}), "rolled_back"),
     (base(verification={"success": False, "improved": False}), "verification_failed"),
     (base(verification_error="timeout"), "verification_failed"),
     (base(approval_status="auto-approved-demo", verification=None), "unapproved_high_risk_action"),
@@ -163,7 +163,7 @@ async def test_same_alert_and_reason_is_deduplicated(monkeypatch):
     assert second == {"reason": "policy_blocked", "notified": False, "deduplicated": True}
     assert len(fake.posts) == 1
     # A different reason for the same alert is still sent.
-    await _notify(base(auto_rollback={"outcome": "success"}))
+    await _notify(base(auto_rollback={"outcome": "success", "executed": True}))
     assert len(fake.posts) == 2
 
 
@@ -174,7 +174,7 @@ async def test_same_alert_and_reason_is_deduplicated(monkeypatch):
 @pytest.mark.asyncio
 async def test_failed_send_is_a_counted_fallback_and_retried_later(monkeypatch, fake):
     monkeypatch.setattr(escalation.httpx, "AsyncClient", fake)
-    a = base(auto_rollback={"outcome": "success"})
+    a = base(auto_rollback={"outcome": "success", "executed": True})
     before = count_fallback()
 
     record = await _notify(a)  # must not raise
@@ -191,7 +191,7 @@ async def test_disabled_sends_nothing(monkeypatch):
     fake = FakeClient()
     monkeypatch.setattr(escalation.httpx, "AsyncClient", fake)
     monkeypatch.setenv("ESCALATION_NOTIFY_ENABLED", "false")
-    record = await _notify(base(auto_rollback={"outcome": "success"}))
+    record = await _notify(base(auto_rollback={"outcome": "success", "executed": True}))
     assert record["skipped"] == "disabled"
     assert fake.posts == []
 
@@ -238,7 +238,7 @@ async def test_malformed_env_never_raises(monkeypatch):
     monkeypatch.setattr(escalation.httpx, "AsyncClient", fake)
     monkeypatch.setenv("ESCALATION_NOTIFY_COOLDOWN_S", "1h")
     monkeypatch.setenv("ESCALATION_NOTIFY_TIMEOUT_S", "soon")
-    a = base(auto_rollback={"outcome": "success"})
+    a = base(auto_rollback={"outcome": "success", "executed": True})
     assert (await _notify(a))["notified"] is True
     assert (await _notify(a)).get("deduplicated") is True  # default cooldown applied
 
@@ -246,7 +246,7 @@ async def test_malformed_env_never_raises(monkeypatch):
 @pytest.mark.asyncio
 async def test_unexpected_error_is_contained(monkeypatch):
     monkeypatch.setattr(escalation, "build_payload", MagicMock(side_effect=RuntimeError("boom")))
-    record = await _notify(base(auto_rollback={"outcome": "success"}))
+    record = await _notify(base(auto_rollback={"outcome": "success", "executed": True}))
     assert record == {"reason": "rolled_back", "notified": False}
 
 
@@ -262,7 +262,7 @@ async def test_slow_listener_hits_the_total_deadline(monkeypatch):
     monkeypatch.setenv("ESCALATION_NOTIFY_TIMEOUT_S", "0.05")
     before = metrics.investigation_fallback_total.labels(
         from_path="escalation_notify", to_path="not_sent", reason="timeout")._value.get()
-    record = await _notify(base(auto_rollback={"outcome": "success"}))
+    record = await _notify(base(auto_rollback={"outcome": "success", "executed": True}))
     assert record["notified"] is False
     assert metrics.investigation_fallback_total.labels(
         from_path="escalation_notify", to_path="not_sent", reason="timeout")._value.get() - before == 1

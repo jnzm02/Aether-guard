@@ -150,7 +150,10 @@ def build_report(analysis: dict[str, Any]) -> IncidentReport:
         else:
             verification_result = "failed"
 
-    auto_rollback_triggered = "auto_rollback" in analysis
+    # A blocked or skipped rollback did not happen (it is escalated instead).
+    auto_rollback = analysis.get("auto_rollback")
+    auto_rollback_triggered = (isinstance(auto_rollback, dict) and bool(auto_rollback.get("executed"))
+                               and auto_rollback.get("outcome") == "success")
 
     # Derive outcome (5 categories)
     outcome = _derive_outcome(

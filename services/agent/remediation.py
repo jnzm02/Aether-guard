@@ -332,15 +332,19 @@ def _rollback(container_name: str, analysis: dict) -> RemediationResult:
                 ROLLBACK_IMAGE,
             )
             container.restart(timeout=30)
+            # A restart is not a rollback: the bad version is still running.
+            # executed=True (something did change → cooldown + verification),
+            # outcome="failed" so nobody reports it as rolled back.
             return RemediationResult(
-                action="ROLLBACK", executed=True, outcome="success",
+                action="ROLLBACK", executed=True, outcome="failed",
                 reason=(
                     f"Rollback image {ROLLBACK_IMAGE!r} not found in local registry. "
                     f"Restarted with current image {current_image!r} as safe fallback. "
                     f"In production: kubectl rollout undo deployment/target-service"
                 ),
                 container=container_name,
-                details={"current_image": current_image, "intended_rollback": ROLLBACK_IMAGE},
+                details={"current_image": current_image, "intended_rollback": ROLLBACK_IMAGE,
+                         "fallback": "restart"},
             )
 
         # Stop, remove, and recreate with previous image.

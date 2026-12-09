@@ -277,3 +277,33 @@ def check_policy(
         )
 
     return _policy_engine.evaluate(action_enum, alert_severity, root_cause_enum, timestamp)
+
+def auto_rollback_decision(
+    alert_severity: str,
+    root_cause: str,
+    timestamp: Optional[datetime] = None,
+) -> PolicyDecision:
+    """
+    May the agent roll back on its own after verification failed?
+
+    A rollback ships different code, so it gets the same policy matrix as a
+    forward ROLLBACK (only bad_deployment allows it), plus one stricter rule:
+    if policy wants approval, the answer is no. There is no real approval step
+    for an automatic rollback, so a human must decide (escalation tells them).
+    Never raises: any error denies.
+    """
+    try:
+        decision = check_policy("ROLLBACK", alert_severity, root_cause, timestamp)
+    except Exception as exc:  # fail closed
+        return PolicyDecision(
+            allowed=False, risk_level=RiskLevel.CRITICAL, requires_approval=False,
+            reason=f"Policy engine error — automatic rollback denied: {exc}", max_blast_radius=0,
+        )
+    if decision.allowed and decision.requires_approval:
+        return PolicyDecision(
+            allowed=False, risk_level=decision.risk_level, requires_approval=True,
+            reason=(f"{decision.reason}; requires human approval, which an automatic "
+                    "rollback cannot get"),
+            max_blast_radius=0,
+        )
+    return decision
