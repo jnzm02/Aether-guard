@@ -42,6 +42,8 @@ from incident_report import build_report
 from incident_storage import get_storage
 import metrics
 import enrichment
+import escalation
+import platform_alerts
 import fallbacks
 import tracing  # OpenTelemetry setup
 from opentelemetry import trace
@@ -750,6 +752,13 @@ async def _process_single_alert(alert: dict[str, Any], source: str = "poll") -> 
         try:
             analysis = await analyze_alert(alert)
 
+            # Platform alerts (capacity, broken autoscaler): no agent action fixes
+            # them, whatever the RCA path concluded (rules, LLM, or a fallback
+            # after the rule engine raised). Applied before the policy gate and
+            # independent of V2_ENABLED.
+            if platform_alerts.enforce(analysis, alertname):
+                log.warning("Platform alert %s: forced %s/IGNORE", alertname, analysis["root_cause"])
+
             # ────────────────────────────────────────────────────────────
             # V2: Policy Gate - Check if action is allowed
             # ────────────────────────────────────────────────────────────
@@ -891,6 +900,19 @@ async def _process_single_alert(alert: dict[str, Any], source: str = "poll") -> 
                         log.error("Verification failed: %s", verify_exc)
                         verification_span.set_attribute("verification.error", str(verify_exc))
                         analysis["verification_error"] = str(verify_exc)
+
+            # ────────────────────────────────────────────────────────────
+            # Escalation: tell a human when the agent hands the incident back
+            # (reporting only — never changes the action or any safety gate)
+            # ────────────────────────────────────────────────────────────
+            escalation_record = await escalation.notify_if_escalated(
+                {**analysis, "severity": (alert.get("labels") or {}).get("severity", "")},
+                dry_run=DRY_RUN,
+                confidence_threshold=CONFIDENCE_THRESHOLD,
+                listener_url=LISTENER_URL,
+            )
+            if escalation_record is not None:
+                analysis["escalation"] = escalation_record
 
             analyses.append(analysis)
             persist_analysis(analysis)

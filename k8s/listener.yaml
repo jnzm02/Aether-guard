@@ -44,6 +44,23 @@ spec:
               value: "target-service"
             - name: MAX_QUEUE_SIZE
               value: "500"
+            # Human notifications (/notify/humans → Telegram) for autoscaler and
+            # agent self-monitoring alerts. Optional: without the secret the
+            # endpoint answers 503 and Alertmanager records the failed notification.
+            #   kubectl -n aether-guard create secret generic listener-secrets \
+            #     --from-literal=TELEGRAM_BOT_TOKEN=... --from-literal=TELEGRAM_CHAT_ID=...
+            - name: TELEGRAM_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: listener-secrets
+                  key: TELEGRAM_BOT_TOKEN
+                  optional: true
+            - name: TELEGRAM_CHAT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: listener-secrets
+                  key: TELEGRAM_CHAT_ID
+                  optional: true
           resources:
             requests:
               cpu:    50m
@@ -63,15 +80,10 @@ spec:
               port: http
             initialDelaySeconds: 3
             periodSeconds: 5
-          volumeMounts:
-            - name: docker-sock
-              mountPath: /var/run/docker.sock
-      volumes:
-        # dev/demo only — replace with k8s API log fetcher in production
-        - name: docker-sock
-          hostPath:
-            path: /var/run/docker.sock
-            type: Socket
+      # No Docker socket: Kubernetes nodes run containerd (dockershim was removed
+      # in 1.24), so a hostPath of type Socket kept this pod in ContainerCreating
+      # forever. Without it the listener enriches alerts with metrics only and
+      # reports docker_available=false; log tails need a k8s API log fetcher.
 ---
 apiVersion: v1
 kind: Service
