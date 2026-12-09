@@ -120,6 +120,27 @@ kubectl -n aether-guard create secret generic listener-secrets \
   --from-literal=TELEGRAM_BOT_TOKEN=... --from-literal=TELEGRAM_CHAT_ID=...
 ```
 
+## End-to-end test: autoscaler alerts (kind)
+
+```bash
+scripts/kind-autoscaler-e2e.sh          # ~20 min; KEEP_CLUSTER=1 to keep the cluster
+```
+
+Creates a throwaway kind cluster (`aether-guard-e2e`; it never touches another
+context), installs metrics-server, deploys this directory through the
+`e2e/kind` overlay (which pins the target-service HPA at max, adds an HPA on a metric
+nobody serves and a pod that cannot be scheduled), then checks:
+
+1. kube-state-metrics → Prometheus sees both HPAs
+2. the agent answers an injected `AutoscalerAtMax` with IGNORE / `capacity_limit` and escalates
+3. an injected `ScaleOutWithoutLoad` at maxReplicas → the agent's live headroom query
+   says "no room" → IGNORE, never RESTART
+4. `ScaledPodsPending`, `AutoscalerUnableToScale`, `AutoscalerAtMax` really fire
+5. Alertmanager routes them only to `aether-guard-humans`, and the agent never sees them
+
+`AutoscalerFlapping` and the leak branch of `ScaleOutWithoutLoad` need 30+ minutes of
+real scaling history; promtool tests (`k8s/rules/tests/`) and the agent's unit tests cover them.
+
 ## Secret Management
 
 The `agent.yaml` file contains a **placeholder** secret with `REPLACE_ME`.  

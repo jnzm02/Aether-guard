@@ -1,0 +1,50 @@
+# Broken-on-purpose workloads for the e2e run (see kustomization.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-unable
+  namespace: aether-guard
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: e2e-unable}
+  template:
+    metadata:
+      labels: {app: e2e-unable}
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.9
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {cpu: 10m, memory: 16Mi}
+---
+# Scales on a metric no adapter serves → ScalingActive=False (FailedGetPodsMetric).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: e2e-unable
+  namespace: aether-guard
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: e2e-unable}
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Pods
+      pods:
+        metric: {name: e2e_metric_nobody_serves}
+        target: {type: AverageValue, averageValue: "1"}
+---
+# Cannot fit on any node → stays Pending.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-unschedulable
+  namespace: aether-guard
+  labels: {app: e2e-unschedulable}
+spec:
+  containers:
+    - name: pause
+      image: registry.k8s.io/pause:3.9
+      resources:
+        requests: {cpu: "64"}
