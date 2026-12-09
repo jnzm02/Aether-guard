@@ -426,25 +426,34 @@ async def receive_webhook(request: Request):
 
 
 # Labels worth showing a human; everything else stays in Alertmanager.
-_HUMAN_LABELS = ("alertname", "severity", "from_path", "to_path", "reason", "component")
+_HUMAN_LABELS = ("alertname", "severity", "escalation", "action", "root_cause", "rca_method",
+                 "from_path", "to_path", "reason", "component")
 _MAX_HUMAN_ALERTS = 10
+_TELEGRAM_MAX_CHARS = 4000
 
 
 def format_human_notification(payload: dict) -> str:
     """Plain-text summary of an Alertmanager webhook payload for a human."""
     alerts = payload.get("alerts", []) or []
-    lines = [f"[{str(payload.get('status', 'unknown')).upper()}] Aether-Guard self-monitoring "
+    title = str(payload.get("title") or "Aether-Guard self-monitoring")[:80]
+    lines = [f"[{str(payload.get('status', 'unknown')).upper()}] {title} "
              f"({len(alerts)} alert{'s' if len(alerts) != 1 else ''})"]
     for alert in alerts[:_MAX_HUMAN_ALERTS]:
         labels = alert.get("labels", {}) or {}
-        shown = " ".join(f"{k}={labels[k]}" for k in _HUMAN_LABELS if k in labels)
+        # Cap each value: the whole message must stay under Telegram's 4096 chars.
+        shown = " ".join(f"{k}={str(labels[k])[:80]}" for k in _HUMAN_LABELS if k in labels)
         lines.append(f"- {alert.get('status', '?')}: {shown}")
-        summary = (alert.get("annotations", {}) or {}).get("summary")
-        if summary:
-            lines.append(f"  {summary}")
+        annotations = alert.get("annotations", {}) or {}
+        for key in ("summary", "description"):
+            if annotations.get(key):
+                lines.append(f"  {str(annotations[key])[:400]}")
     if len(alerts) > _MAX_HUMAN_ALERTS:
         lines.append(f"... and {len(alerts) - _MAX_HUMAN_ALERTS} more (see Alertmanager)")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    # Telegram rejects messages over 4096 chars (→ 503, nothing delivered).
+    if len(text) > _TELEGRAM_MAX_CHARS:
+        text = text[: _TELEGRAM_MAX_CHARS - 40] + "\n… (truncated, see Alertmanager)"
+    return text
 
 
 @app.post(
@@ -458,7 +467,8 @@ def format_human_notification(payload: dict) -> str:
 )
 async def notify_humans(request: Request):
     """
-    Receiver for alerts about the agent itself (component="aether-guard-agent").
+    Receiver for alerts about the agent itself (component="aether-guard-agent")
+    and for the agent's own escalations (incidents it hands back to a human).
 
     These alerts must never reach the agent: this endpoint does NOT enqueue
     anything into alert_queue. It only forwards a plain-text summary to Telegram.

@@ -114,3 +114,41 @@ def test_self_alerts_route_to_humans_endpoint_not_the_agent(config):
     humans = next(r for r in cfg["receivers"] if r["name"] == "aether-guard-humans")
     urls = [w["url"] for w in humans.get("webhook_configs", [])]
     assert urls == ["http://listener:8081/notify/humans"]
+
+
+def test_escalation_payload_from_the_agent_is_formatted_with_its_title(client, monkeypatch):
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(listener, "send_telegram_message", send)
+    payload = {
+        "title": "Aether-Guard escalation [DRY_RUN]",
+        "status": "firing",
+        "alerts": [{
+            "status": "firing",
+            "labels": {"alertname": "HighCPU", "severity": "warning", "escalation": "dry_run_recommendation",
+                       "action": "RESTART", "root_cause": "cpu_saturation", "rca_method": "rule-based"},
+            "annotations": {"summary": "confidence 0.90; remediation dry_run: would restart",
+                            "description": "CPU pinned at 98% with normal traffic"},
+        }],
+    }
+
+    assert client.post("/notify/humans", json=payload).status_code == 200
+    assert listener.alert_queue == []  # escalations never reach the agent queue either
+    message = send.call_args.args[0]
+    assert message.startswith("[FIRING] Aether-Guard escalation [DRY_RUN]")
+    assert "escalation=dry_run_recommendation" in message
+    assert "action=RESTART" in message
+    assert "CPU pinned at 98%" in message
+
+
+def test_default_title_is_unchanged_for_alertmanager_payloads():
+    assert "Aether-Guard self-monitoring" in listener.format_human_notification(self_alert())
+
+
+def test_message_fits_telegram_limit_even_with_huge_values():
+    alert = {"status": "firing", "labels": {k: "x" * 5000 for k in listener._HUMAN_LABELS},
+             "annotations": {"summary": "y" * 5000, "description": "z" * 5000}}
+    text = listener.format_human_notification({"title": "t" * 500, "status": "firing",
+                                               "alerts": [alert] * 10})
+    assert len(text) <= 4000
+    assert text.endswith("(truncated, see Alertmanager)")
+    assert len(listener.format_human_notification({"status": "firing", "alerts": [alert]})) < 4096

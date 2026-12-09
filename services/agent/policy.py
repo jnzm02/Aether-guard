@@ -16,6 +16,8 @@ from datetime import datetime, time
 from enum import Enum
 from typing import Optional
 
+from platform_alerts import HUMAN_ONLY_ROOT_CAUSES
+
 
 class ActionType(Enum):
     """Remediation action types (same as current system)."""
@@ -42,7 +44,17 @@ class RootCauseCategory(Enum):
     TRAFFIC_SPIKE = "traffic_spike"
     GOROUTINE_LEAK = "goroutine_leak"
     DISK_PRESSURE = "disk_pressure"
+    # Platform problems (Kubernetes autoscaler). The agent has no action that fixes
+    # them, so they are human-only: see HUMAN_ONLY_ROOT_CAUSES.
+    CAPACITY_LIMIT = "capacity_limit"                      # at maxReplicas, or no room to schedule
+    AUTOSCALER_MISCONFIGURED = "autoscaler_misconfigured"  # HPA broken or flapping
     UNKNOWN = "unknown"
+
+
+# Root causes only a human can fix (see platform_alerts.py). The policy matrix
+# below allows nothing but IGNORE for them.
+assert HUMAN_ONLY_ROOT_CAUSES == {
+    RootCauseCategory.CAPACITY_LIMIT.value, RootCauseCategory.AUTOSCALER_MISCONFIGURED.value}
 
 
 @dataclass
@@ -100,6 +112,21 @@ class PolicyEngine:
         # deny-by-default policy would block the action even though the rule classifies it.
         ("warning", RootCauseCategory.DISK_PRESSURE, ActionType.SCALE): (True, RiskLevel.MEDIUM),
         ("critical", RootCauseCategory.DISK_PRESSURE, ActionType.SCALE): (True, RiskLevel.HIGH),
+
+        # Capacity limit / broken autoscaler → no automated action. RESTART drops a
+        # serving pod when there is no headroom, SCALE fights the HPA (and is not
+        # implemented), ROLLBACK changes code for a platform problem. Listed as
+        # explicit denials so the reason says "forbidden", not "no policy".
+        **{
+            (sev, cause, act): (False, None)
+            for sev in ("warning", "critical")
+            for cause in (RootCauseCategory.CAPACITY_LIMIT, RootCauseCategory.AUTOSCALER_MISCONFIGURED)
+            for act in (ActionType.RESTART, ActionType.SCALE, ActionType.ROLLBACK)
+        },
+        ("warning", RootCauseCategory.CAPACITY_LIMIT, ActionType.IGNORE): (True, RiskLevel.LOW),
+        ("critical", RootCauseCategory.CAPACITY_LIMIT, ActionType.IGNORE): (True, RiskLevel.LOW),
+        ("warning", RootCauseCategory.AUTOSCALER_MISCONFIGURED, ActionType.IGNORE): (True, RiskLevel.LOW),
+        ("critical", RootCauseCategory.AUTOSCALER_MISCONFIGURED, ActionType.IGNORE): (True, RiskLevel.LOW),
 
         # Unknown causes → very conservative (IGNORE only by default)
         ("warning", RootCauseCategory.UNKNOWN, ActionType.IGNORE): (True, RiskLevel.LOW),

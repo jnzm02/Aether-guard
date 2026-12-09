@@ -1,0 +1,162 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Autoscaler alerts (Kubernetes only) — Aether-Guard watches the HPA / KEDA.
+#
+# The platform autoscaler owns replica counts; these alerts fire when it is
+# out of headroom, broken, oscillating, scaling for a reason other than load,
+# or scaling into a cluster with no room. They need kube-state-metrics
+# (k8s/kube-state-metrics.yaml). KEDA ScaledObjects create HPAs, so the same
+# kube_horizontalpodautoscaler_* series cover KEDA too.
+#
+# Convention: an HPA is named after the Deployment it scales, and that name is
+# also the pods' `app` label (true for every service in k8s/). The traffic join
+# in ScaleOutWithoutLoad relies on it.
+#
+# Routing (k8s/alertmanager.yaml): ScaleOutWithoutLoad goes to the agent, which
+# RESTARTs when per-pod goroutines/heap are climbing; the rest go to humans
+# (listener /notify/humans): no agent action fixes capacity or a broken HPA.
+#
+# Tests: k8s/rules/tests/autoscaler_alerts_test.yml (promtool test rules).
+# Not loaded by the Docker Compose stack: there is no autoscaler there.
+# ─────────────────────────────────────────────────────────────────────────────
+groups:
+  - name: aether_guard_autoscaler
+    interval: 30s
+    rules:
+      # Out of headroom: the HPA wants max replicas and already runs them.
+      # Load above this point is unserved; raising maxReplicas or fixing the
+      # per-pod cost are human decisions.
+      - alert: AutoscalerAtMax
+        expr: |
+          (
+            kube_horizontalpodautoscaler_status_current_replicas
+              >= on (namespace, horizontalpodautoscaler)
+            kube_horizontalpodautoscaler_spec_max_replicas
+          )
+          and on (namespace, horizontalpodautoscaler)
+          (
+            kube_horizontalpodautoscaler_status_desired_replicas
+              >= on (namespace, horizontalpodautoscaler)
+            kube_horizontalpodautoscaler_spec_max_replicas
+          )
+        for: 10m
+        labels:
+          severity: warning
+          category: autoscaler
+          service: "{{ $labels.horizontalpodautoscaler }}"
+        annotations:
+          summary: "HPA {{ $labels.namespace }}/{{ $labels.horizontalpodautoscaler }} has been at maxReplicas for 10m"
+          description: >-
+            The autoscaler wants at least maxReplicas and is already running them, so
+            any further load is unserved. Check the SLO alerts for this service; if
+            they are burning, raise maxReplicas or reduce per-pod cost.
+
+      # Broken autoscaler: it cannot read its metrics or cannot change the scale.
+      # Typical causes: metrics-server missing, the target metric absent, RBAC,
+      # or the scale target missing. Ignored when the workload is scaled to zero
+      # (KEDA idle), where ScalingActive=false is expected.
+      - alert: AutoscalerUnableToScale
+        expr: |
+          (
+            kube_horizontalpodautoscaler_status_condition{condition=~"ScalingActive|AbleToScale", status="false"} == 1
+          )
+          unless on (namespace, horizontalpodautoscaler)
+          (
+            kube_horizontalpodautoscaler_status_current_replicas == 0
+          )
+        for: 10m
+        labels:
+          severity: warning
+          category: autoscaler
+          service: "{{ $labels.horizontalpodautoscaler }}"
+        annotations:
+          summary: "HPA {{ $labels.namespace }}/{{ $labels.horizontalpodautoscaler }} cannot scale ({{ $labels.condition }}=false)"
+          description: >-
+            The autoscaler is not working, so the service will not scale under load.
+            Run `kubectl describe hpa {{ $labels.horizontalpodautoscaler }} -n {{ $labels.namespace }}`
+            and check metrics-server (`kubectl top pods`). This is a configuration
+            problem: restarting the service does not help.
+
+      # Oscillation: the desired replica count moved both up AND down in each of
+      # the last two 15-minute halves. A single burst (up, then later down)
+      # never satisfies all four, so normal scale-up/scale-down is not flapping.
+      - alert: AutoscalerFlapping
+        expr: |
+          (
+            count_over_time((kube_horizontalpodautoscaler_status_desired_replicas - kube_horizontalpodautoscaler_status_desired_replicas offset 1m > 0)[15m:1m]) > 0
+          )
+          and on (namespace, horizontalpodautoscaler)
+          (
+            count_over_time((kube_horizontalpodautoscaler_status_desired_replicas - kube_horizontalpodautoscaler_status_desired_replicas offset 1m < 0)[15m:1m]) > 0
+          )
+          and on (namespace, horizontalpodautoscaler)
+          (
+            count_over_time((kube_horizontalpodautoscaler_status_desired_replicas - kube_horizontalpodautoscaler_status_desired_replicas offset 1m > 0)[15m:1m] offset 15m) > 0
+          )
+          and on (namespace, horizontalpodautoscaler)
+          (
+            count_over_time((kube_horizontalpodautoscaler_status_desired_replicas - kube_horizontalpodautoscaler_status_desired_replicas offset 1m < 0)[15m:1m] offset 15m) > 0
+          )
+        for: 5m
+        labels:
+          severity: warning
+          category: autoscaler
+          service: "{{ $labels.horizontalpodautoscaler }}"
+        annotations:
+          summary: "HPA {{ $labels.namespace }}/{{ $labels.horizontalpodautoscaler }} is flapping"
+          description: >-
+            The desired replica count keeps reversing direction. Pods are created and
+            destroyed repeatedly (cold starts, connection churn). Increase the
+            scale-down stabilization window or move the target away from the
+            metric's normal range.
+
+      # Scaling without traffic: the HPA scaled up over the last 30m while request
+      # rate did not grow (≤ +10%). CPU or memory per request went up: a leak, a
+      # CPU-spinning goroutine/thread, GC pressure, or a bad deploy — scaling
+      # hides it and multiplies cost. Requires per-pod request metrics with the
+      # `app` label (kubernetes-pods scrape job).
+      - alert: ScaleOutWithoutLoad
+        expr: |
+          label_replace(
+            kube_horizontalpodautoscaler_status_desired_replicas
+              > on (namespace, horizontalpodautoscaler)
+            (kube_horizontalpodautoscaler_status_desired_replicas offset 30m),
+            "app", "$1", "horizontalpodautoscaler", "(.*)"
+          )
+          and on (namespace, app)
+          (
+            sum by (namespace, app) (rate(aether_guard_http_requests_total{job="kubernetes-pods"}[5m]))
+              <= on (namespace, app)
+            1.1 * sum by (namespace, app) (rate(aether_guard_http_requests_total{job="kubernetes-pods"}[5m] offset 30m))
+          )
+        for: 10m
+        labels:
+          severity: warning
+          category: autoscaler
+          service: "{{ $labels.app }}"
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.app }} scaled out without more traffic"
+          description: >-
+            Replicas went up over the last 30 minutes but request rate did not, so each
+            request now costs more. Look for a memory or goroutine/thread leak, GC
+            pressure, or a recent deploy before raising limits: more pods only hide it.
+
+      # No room: pods stay Pending in a namespace that has an autoscaler, usually
+      # because a scale-up asked for more than the nodes can fit.
+      - alert: ScaledPodsPending
+        expr: |
+          (
+            sum by (namespace) (kube_pod_status_phase{phase="Pending"} == 1) > 0
+          )
+          and on (namespace)
+          count by (namespace) (kube_horizontalpodautoscaler_spec_max_replicas)
+        for: 5m
+        labels:
+          severity: warning
+          category: autoscaler
+        annotations:
+          summary: "{{ $value }} pod(s) Pending for 5m in {{ $labels.namespace }} (namespace has an autoscaler)"
+          description: >-
+            Pods cannot be scheduled, so a scale-up is not taking effect. Usually the
+            cluster is out of CPU/memory or a node selector/taint does not match:
+            `kubectl get events -n {{ $labels.namespace }} --field-selector reason=FailedScheduling`.
+            This is a cluster capacity problem, not a service problem.

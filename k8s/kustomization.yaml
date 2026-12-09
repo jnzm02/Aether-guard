@@ -12,6 +12,15 @@ resources:
   - listener.yaml
   - agent.yaml
   - grafana.yaml
+  - kube-state-metrics.yaml
+
+# Autoscaler alert rules live as a plain rules file so promtool can unit-test
+# them (k8s/rules/tests/); kustomize turns them into a ConfigMap. The hash suffix
+# rolls the Prometheus pod when the rules change.
+configMapGenerator:
+  - name: prometheus-autoscaler-rules
+    files:
+      - rules/autoscaler_alerts.yml
 
 # Image tags — override for each environment:
 #   kustomize edit set image aether-guard/target-service:v1.2.3

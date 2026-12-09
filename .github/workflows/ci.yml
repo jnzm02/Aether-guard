@@ -149,6 +149,22 @@ jobs:
       - name: Check Alertmanager config
         run: amtool check-config infra/alertmanager/alertmanager.yml
 
+      - name: Check + unit-test Kubernetes autoscaler alert rules
+        run: |
+          promtool check rules k8s/rules/autoscaler_alerts.yml
+          promtool test rules k8s/rules/tests/*_test.yml
+
+      - name: Check Kubernetes Alertmanager config and routing
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 -c "import yaml; d=[x for x in yaml.safe_load_all(open('k8s/alertmanager.yaml')) if x and x['kind']=='ConfigMap'][0]; open('/tmp/k8s-alertmanager.yml','w').write(d['data']['alertmanager.yml'])"
+          amtool check-config /tmp/k8s-alertmanager.yml
+          # Autoscaler and agent self-monitoring alerts must reach humans, never the agent.
+          test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=AutoscalerAtMax category=autoscaler severity=warning)" = "aether-guard-humans"
+          test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=AetherGuardInvestigationFallback component=aether-guard-agent severity=warning)" = "aether-guard-humans"
+          test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=SLOErrorBudgetBurnCritical severity=critical)" = "aether-guard-listener"
+          test "$(amtool config routes test --config.file=/tmp/k8s-alertmanager.yml alertname=ScaleOutWithoutLoad category=autoscaler severity=warning)" = "aether-guard-listener"
+
   # ── 5. Docker: build all images ─────────────────────────────────────────────
   docker-build:
     name: Docker — Build All Images
