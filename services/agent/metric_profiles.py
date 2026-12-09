@@ -64,12 +64,21 @@ def get_runtime() -> str:
     return rt if rt in _PROFILES else "go"
 
 
-def metric_expr(signal: str, job: str, runtime: str | None = None) -> str | None:
+def metric_expr(
+    signal: str, job: str, runtime: str | None = None, *, selector: str | None = None,
+) -> str | None:
     """
     Return the PromQL for a logical signal under the active (or given) runtime,
     with `{job}` substituted. Returns None when the signal is unavailable for
     that runtime (caller should treat it as "metric absent").
+
+    `selector` replaces the `job="..."` matcher entirely (e.g.
+    `namespace="ns", app="svc"` to select one Kubernetes workload's pods).
     """
     prof = _PROFILES.get(runtime or get_runtime(), _PROFILES["go"])
     template = prof.get(signal)
-    return template.format(job=job) if template else None
+    if not template:
+        return None
+    if selector is not None:
+        return template.replace('job="{job}"', "{selector}").format(selector=selector)
+    return template.format(job=job)

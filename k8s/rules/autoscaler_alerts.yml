@@ -11,8 +11,9 @@
 # also the pods' `app` label (true for every service in k8s/). The traffic join
 # in ScaleOutWithoutLoad relies on it.
 #
-# Routing: category="autoscaler" goes to humans (listener /notify/humans) until
-# the agent learns what to do with these (it can't change an HPA).
+# Routing (k8s/alertmanager.yaml): ScaleOutWithoutLoad goes to the agent, which
+# RESTARTs when per-pod goroutines/heap are climbing; the rest go to humans
+# (listener /notify/humans): no agent action fixes capacity or a broken HPA.
 #
 # Tests: k8s/rules/tests/autoscaler_alerts_test.yml (promtool test rules).
 # Not loaded by the Docker Compose stack: there is no autoscaler there.

@@ -43,6 +43,7 @@ from incident_storage import get_storage
 import metrics
 import enrichment
 import escalation
+import platform_alerts
 import fallbacks
 import tracing  # OpenTelemetry setup
 from opentelemetry import trace
@@ -750,6 +751,13 @@ async def _process_single_alert(alert: dict[str, Any], source: str = "poll") -> 
 
         try:
             analysis = await analyze_alert(alert)
+
+            # Platform alerts (capacity, broken autoscaler): no agent action fixes
+            # them, whatever the RCA path concluded (rules, LLM, or a fallback
+            # after the rule engine raised). Applied before the policy gate and
+            # independent of V2_ENABLED.
+            if platform_alerts.enforce(analysis, alertname):
+                log.warning("Platform alert %s: forced %s/IGNORE", alertname, analysis["root_cause"])
 
             # ────────────────────────────────────────────────────────────
             # V2: Policy Gate - Check if action is allowed

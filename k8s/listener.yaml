@@ -80,15 +80,10 @@ spec:
               port: http
             initialDelaySeconds: 3
             periodSeconds: 5
-          volumeMounts:
-            - name: docker-sock
-              mountPath: /var/run/docker.sock
-      volumes:
-        # dev/demo only — replace with k8s API log fetcher in production
-        - name: docker-sock
-          hostPath:
-            path: /var/run/docker.sock
-            type: Socket
+      # No Docker socket: Kubernetes nodes run containerd (dockershim was removed
+      # in 1.24), so a hostPath of type Socket kept this pod in ContainerCreating
+      # forever. Without it the listener enriches alerts with metrics only and
+      # reports docker_available=false; log tails need a k8s API log fetcher.
 ---
 apiVersion: v1
 kind: Service

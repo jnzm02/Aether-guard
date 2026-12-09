@@ -58,6 +58,12 @@ Root-cause categories — set "root_cause" to EXACTLY ONE of these tokens
   bad_deployment      A recent release/config change introduced a regression.
   goroutine_leak      Goroutine count grows unbounded (resource leak).
   disk_pressure       Disk exhaustion / ENOSPC.
+  capacity_limit      Platform out of room: autoscaler at maxReplicas, or pods Pending
+                      because the cluster cannot schedule them.  Action: IGNORE
+                      (a human must raise limits or add nodes; restarting drops capacity).
+  autoscaler_misconfigured  The autoscaler itself is broken or flapping (cannot read
+                      metrics, cannot scale, oscillates).  Action: IGNORE (a human
+                      must fix the HPA/KEDA configuration).
   unknown             Evidence insufficient to classify (handled conservatively).
 
 Confidence calibration (BE HONEST — do not inflate):

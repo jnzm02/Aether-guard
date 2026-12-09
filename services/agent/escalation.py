@@ -30,6 +30,7 @@ import httpx
 
 import fallbacks
 import metrics as agent_metrics
+from platform_alerts import HUMAN_ONLY_ROOT_CAUSES
 
 log = logging.getLogger("aether-guard.escalation")
 
@@ -42,6 +43,7 @@ REASONS = (
     "remediation_failed",            # chosen action could not be carried out (e.g. SCALE)
     "policy_blocked",                # agent wanted to act, policy stopped it
     "analysis_failed",               # RCA itself failed (LLM down, invalid answers)
+    "requires_human",                # root cause only a human can fix (capacity, autoscaler)
     "dry_run_recommendation",        # DRY_RUN: agent would have acted; a human must decide
     "low_confidence",                # agent did not know what to do / was not sure enough to act
 )
@@ -97,6 +99,10 @@ def escalation_reason(analysis: dict[str, Any], *, confidence_threshold: float) 
         return "policy_blocked"
     if analysis.get("rca_method") == "fallback-error":
         return "analysis_failed"
+    # Platform problems the agent cannot fix: a human must act even when the
+    # diagnosis is certain (a confident IGNORE would otherwise stay silent).
+    if analysis.get("root_cause") in HUMAN_ONLY_ROOT_CAUSES:
+        return "requires_human"
     # A real action the confidence gate refused (cooldown skips stay quiet: the
     # previous action on this container is already in flight).
     if (remediation.get("outcome") == "skipped" and action not in (None, "IGNORE")
