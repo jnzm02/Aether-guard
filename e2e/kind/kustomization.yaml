@@ -1,0 +1,63 @@
+# End-to-end overlay for the autoscaler alerts (scripts/kind-autoscaler-e2e.sh; base: k8s/).
+# Local kind only: it deliberately breaks things so every platform alert fires.
+#
+#   AutoscalerAtMax          target-service HPA pinned at maxReplicas=minReplicas=2
+#   AutoscalerUnableToScale  e2e-unable HPA reads a pods metric nobody serves
+#   ScaledPodsPending        e2e-unschedulable asks for 64 CPUs
+#
+# Also: DRY_RUN on, one listener replica (its queue is in-memory, so the agent
+# must poll the replica that got the webhook), no Grafana / Java demo.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../k8s
+  - fixtures.yaml
+
+patches:
+  - target: {kind: HorizontalPodAutoscaler, name: target-service}
+    patch: |-
+      - op: replace
+        path: /spec/maxReplicas
+        value: 2
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: agent, namespace: aether-guard}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: agent
+                env:
+                  - {name: DRY_RUN, value: "true"}
+  - target: {kind: Deployment, name: listener}
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  # Not needed for this test (and the Java image build pulls from Maven Central).
+  - target: {kind: Deployment, name: target-service-java}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: target-service-java}
+  - target: {kind: Service, name: target-service-java}
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata: {name: target-service-java}
+  - target: {kind: HorizontalPodAutoscaler, name: target-service-java}
+    patch: |-
+      $patch: delete
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata: {name: target-service-java}
+  - target: {kind: Deployment, name: grafana}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: grafana}

@@ -70,7 +70,8 @@ minikube service agent       -n aether-guard  # :30082
 | `agent.yaml` | Secret template + PVC (1 Gi) + Deployment + NodePort |
 | `grafana.yaml` | ConfigMap (provisioning) + PVC (1 Gi) + Deployment + NodePort |
 | `kube-state-metrics.yaml` | Read-only object-state exporter (HPA replicas/conditions, pod phase), namespaced Role, scraped by Prometheus — how Aether-Guard sees the autoscaler |
-| `kustomization.yaml` | Kustomize root — applies all resources |
+| `rules/autoscaler_alerts.yml` | Autoscaler alerts (AutoscalerAtMax, AutoscalerUnableToScale, AutoscalerFlapping, ScaleOutWithoutLoad, ScaledPodsPending), routed to humans. Unit tests: `promtool test rules k8s/rules/tests/*_test.yml`. Mounted via a kustomize-generated ConfigMap, so deploy with `kubectl apply -k k8s/` (a plain `-f prometheus.yaml` can't find it) |
+| `kustomization.yaml` | Kustomize root — applies all resources, generates the autoscaler-rules ConfigMap |
 
 ## NodePort Mapping
 
@@ -106,6 +107,39 @@ curl -s "$AGENT/analyses" | jq '.[-3:] | .[] | {alertname, action, confidence}'
 # Force Prometheus config reload (after ConfigMap update)
 curl -X POST http://$(minikube ip):30090/-/reload
 ```
+
+## Human notifications
+
+Autoscaler alerts and the agent's own alerts go to the `aether-guard-humans` receiver,
+which calls the listener's `/notify/humans` (Telegram) and never queues anything for
+the agent. Give the listener its Telegram credentials (optional; without them the
+endpoint answers 503 and Alertmanager records the failed notification):
+
+```bash
+kubectl -n aether-guard create secret generic listener-secrets \
+  --from-literal=TELEGRAM_BOT_TOKEN=... --from-literal=TELEGRAM_CHAT_ID=...
+```
+
+## End-to-end test: autoscaler alerts (kind)
+
+```bash
+scripts/kind-autoscaler-e2e.sh          # ~20 min; KEEP_CLUSTER=1 to keep the cluster
+```
+
+Creates a throwaway kind cluster (`aether-guard-e2e`; it never touches another
+context), installs metrics-server, deploys this directory through the
+`e2e/kind` overlay (which pins the target-service HPA at max, adds an HPA on a metric
+nobody serves and a pod that cannot be scheduled), then checks:
+
+1. kube-state-metrics → Prometheus sees both HPAs
+2. the agent answers an injected `AutoscalerAtMax` with IGNORE / `capacity_limit` and escalates
+3. an injected `ScaleOutWithoutLoad` at maxReplicas → the agent's live headroom query
+   says "no room" → IGNORE, never RESTART
+4. `ScaledPodsPending`, `AutoscalerUnableToScale`, `AutoscalerAtMax` really fire
+5. Alertmanager routes them only to `aether-guard-humans`, and the agent never sees them
+
+`AutoscalerFlapping` and the leak branch of `ScaleOutWithoutLoad` need 30+ minutes of
+real scaling history; promtool tests (`k8s/rules/tests/`) and the agent's unit tests cover them.
 
 ## Secret Management
 

@@ -22,6 +22,26 @@ data:
       receiver: aether-guard-listener
 
       routes:
+        # Alerts about the agent itself never go to the agent (it could act on
+        # the monitored service because of its own failure) — straight to a human.
+        - matchers: ['component="aether-guard-agent"']
+          receiver: aether-guard-humans
+          continue: false
+        # ScaleOutWithoutLoad is the one autoscaler alert the agent can act on: it
+        # checks per-pod goroutine/heap trends and RESTARTs a leak that scaling hides.
+        - matchers: ['alertname="ScaleOutWithoutLoad"']
+          receiver: aether-guard-listener
+          group_by: [alertname, namespace, service]
+          continue: false
+        # Other autoscaler alerts (k8s/rules/autoscaler_alerts.yml) are platform
+        # problems no agent action fixes (capacity, broken HPA): straight to a human.
+        # (If one still reaches the agent, its rules classify it as capacity_limit /
+        # autoscaler_misconfigured → IGNORE + escalate.)
+        - matchers: ['category="autoscaler"']
+          receiver: aether-guard-humans
+          group_by: [alertname, namespace, service]
+          repeat_interval: 4h
+          continue: false
         - match:
             severity: critical
           receiver: aether-guard-listener
@@ -34,6 +54,12 @@ data:
           repeat_interval: 1h
 
     receivers:
+      # Human notification: the listener forwards to Telegram (TELEGRAM_* env)
+      # and never queues these for the agent. 503 = notifier not configured.
+      - name: aether-guard-humans
+        webhook_configs:
+          - url: "http://listener:8081/notify/humans"
+            send_resolved: true
       - name: aether-guard-listener
         webhook_configs:
           - url: "http://listener:8081/webhook"
