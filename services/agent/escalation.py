@@ -123,14 +123,77 @@ def _clean(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def build_payload(analysis: dict[str, Any], reason: str, *, dry_run: bool) -> dict[str, Any]:
-    """Alertmanager-shaped payload understood by the listener's /notify/humans."""
+# What each reason means for the human reading the notification, and what to do.
+REASON_TEXT = {
+    "rollback_not_executed": ("The fix made things worse, and it was NOT undone",
+                              "Roll back or revert the last change manually, now."),
+    "rolled_back": ("The agent acted, metrics got worse, and it rolled back",
+                    "Check the service is healthy and find out why the fix failed."),
+    "verification_failed": ("The agent acted but could not confirm the fix worked",
+                            "Check the service's error rate and latency now."),
+    "unapproved_high_risk_action": ("A high-risk action ran without real approval",
+                                    "Review the action that was taken."),
+    "unverified_action": ("The agent acted but could not measure the result",
+                          "Check the service's error rate and latency now."),
+    "remediation_failed": ("The chosen fix could not be carried out",
+                           "Apply the fix manually."),
+    "policy_blocked": ("The agent wanted to act, but policy blocked it",
+                       "Decide whether the proposed action should be taken."),
+    "analysis_failed": ("The agent could not diagnose this alert",
+                        "Investigate the alert manually, and check the agent's LLM access."),
+    "requires_human": ("A platform problem the agent cannot fix",
+                       "Add capacity or fix the autoscaler (see details)."),
+    "dry_run_recommendation": ("DRY_RUN: the agent would have acted",
+                               "Decide whether to take the recommended action."),
+    "low_confidence": ("The agent was not confident enough to act",
+                       "Investigate the alert manually."),
+}
+
+_METHOD_TEXT = {"rule-based": "rules", "llm-assisted": "LLM", "fallback-error": "analysis failed"}
+
+
+def _diagnosis(analysis: dict[str, Any]) -> str:
+    method = str(analysis.get("rca_method") or "")
+    if method == "fallback-error":
+        return "not available (analysis failed)"
+    cause = str(analysis.get("root_cause") or "unknown").replace("_", " ")
+    via = _METHOD_TEXT.get(method) or ("LLM + past incidents" if method.startswith("rag") else method)
+    return f"{cause} · {_confidence(analysis):.0%} confidence" + (f" · via {via}" if via else "")
+
+
+def _agent_action(analysis: dict[str, Any]) -> str:
     remediation = analysis.get("remediation") or {}
     policy = analysis.get("policy_decision") or {}
-    summary = (f"confidence {_confidence(analysis):.2f}; "
-               f"remediation {remediation.get('outcome', 'n/a')}: {remediation.get('reason', '')}")
-    if analysis.get("policy_blocked") and policy.get("reason"):
-        summary = f"policy: {policy['reason']}; " + summary
+    action = str(analysis.get("action") or "IGNORE")
+    outcome = remediation.get("outcome")
+    target = remediation.get("container") or "the service"
+    if analysis.get("policy_blocked"):
+        text = "None (blocked by policy" + (f": {policy['reason']})" if policy.get("reason") else ")")
+    elif action == "IGNORE":
+        text = "None"
+    elif outcome == "dry_run":
+        text = f"Would {action} {target} (DRY_RUN: nothing executed)"
+    elif outcome == "success":
+        text = f"{action} {target}: done"
+    elif outcome in ("failed", "skipped"):
+        text = f"{action} {outcome}: {remediation.get('reason', '')}"
+    else:
+        text = f"{action}: {outcome or 'n/a'}"
+    rollback = analysis.get("auto_rollback")
+    if isinstance(rollback, dict):
+        text += f". Rollback: {rollback.get('outcome', 'n/a')}"
+        if rollback.get("reason"):
+            text += f" ({rollback['reason']})"
+    return text
+
+
+def build_payload(analysis: dict[str, Any], reason: str, *, dry_run: bool) -> dict[str, Any]:
+    """
+    Alertmanager-shaped payload for the listener's /notify/humans. The
+    annotations are written for a person: why they are needed, what the agent
+    concluded and did, and what to do next (the listener lays them out).
+    """
+    headline, next_step = REASON_TEXT.get(reason, (reason.replace("_", " "), "Investigate manually."))
     return {
         "title": "Aether-Guard escalation" + (" [DRY_RUN]" if dry_run else ""),
         "status": "firing",
@@ -145,8 +208,11 @@ def build_payload(analysis: dict[str, Any], reason: str, *, dry_run: bool) -> di
                 "rca_method": _clean(analysis.get("rca_method", ""), 40),
             },
             "annotations": {
-                "summary": _clean(summary, 300),
+                "summary": headline,
+                "diagnosis": _clean(_diagnosis(analysis), 160),
+                "agent_action": _clean(_agent_action(analysis), 300),
                 "description": _clean(analysis.get("reasoning", ""), 400),
+                "next_step": next_step,
             },
         }],
     }

@@ -134,10 +134,11 @@ def test_escalation_payload_from_the_agent_is_formatted_with_its_title(client, m
     assert client.post("/notify/humans", json=payload).status_code == 200
     assert listener.alert_queue == []  # escalations never reach the agent queue either
     message = send.call_args.args[0]
-    assert message.startswith("[FIRING] Aether-Guard escalation [DRY_RUN]")
-    assert "escalation=dry_run_recommendation" in message
-    assert "action=RESTART" in message
-    assert "CPU pinned at 98%" in message
+    lines = message.splitlines()
+    assert lines[0] == "🟠 WARNING · HighCPU"  # what a phone preview shows
+    assert lines[1] == "Aether-Guard escalation [DRY_RUN]"
+    assert "⚠️ Why: confidence 0.90; remediation dry_run: would restart" in message
+    assert "📝 Details: CPU pinned at 98% with normal traffic" in message
 
 
 def test_default_title_is_unchanged_for_alertmanager_payloads():
@@ -152,3 +153,38 @@ def test_message_fits_telegram_limit_even_with_huge_values():
     assert len(text) <= 4000
     assert text.endswith("(truncated, see Alertmanager)")
     assert len(listener.format_human_notification({"status": "firing", "alerts": [alert]})) < 4096
+
+
+def test_structured_escalation_card():
+    payload = {"title": "Aether-Guard escalation", "status": "firing", "alerts": [{
+        "status": "firing",
+        "labels": {"alertname": "SLOLatencyP99Breach", "severity": "critical",
+                   "escalation": "analysis_failed", "action": "IGNORE"},
+        "annotations": {"summary": "The agent could not diagnose this alert",
+                        "diagnosis": "not available (analysis failed)", "agent_action": "None",
+                        "description": "LLM provider rejected the API key",
+                        "next_step": "Investigate the alert manually"}}]}
+    assert listener.format_human_notification(payload).splitlines() == [
+        "🔴 CRITICAL · SLOLatencyP99Breach",
+        "Aether-Guard escalation",
+        "",
+        "⚠️ Why: The agent could not diagnose this alert",
+        "🔍 Diagnosis: not available (analysis failed)",
+        "🛠 Agent action: None",
+        "📝 Details: LLM provider rejected the API key",
+        "👉 Next: Investigate the alert manually",
+    ]
+
+
+def test_self_alert_card_shows_summary_and_context_labels():
+    text = listener.format_human_notification(self_alert())
+    assert text.splitlines()[1] == "Aether-Guard self-monitoring"
+    assert "🏷 " in text and "component=aether-guard-agent" in text
+    assert "⚠️ Why" not in text  # not an escalation
+
+
+def test_resolved_alert_is_marked():
+    payload = self_alert()
+    payload["alerts"][0]["status"] = "resolved"
+    assert listener.format_human_notification(payload).splitlines()[0].startswith("✅ ")
+    assert "RESOLVED" in listener.format_human_notification(payload).splitlines()[0]

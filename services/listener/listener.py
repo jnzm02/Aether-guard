@@ -432,23 +432,65 @@ _MAX_HUMAN_ALERTS = 10
 _TELEGRAM_MAX_CHARS = 4000
 
 
+_SEVERITY_ICON = {"critical": "🔴", "error": "🔴", "warning": "🟠", "info": "🔵"}
+# Labels worth showing as context when an alert is not an agent escalation
+# (Alertmanager self-monitoring alerts carry their facts in labels).
+_CONTEXT_LABELS = ("component", "from_path", "to_path", "reason", "service", "namespace")
+
+
+def _cap(value, limit: int) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _format_alert(alert: dict, subtitle: str | None = None) -> list[str]:
+    labels = alert.get("labels", {}) or {}
+    ann = alert.get("annotations", {}) or {}
+    status = str(alert.get("status", "firing")).lower()
+    severity = str(labels.get("severity") or "unknown").lower()
+    icon = "✅" if status == "resolved" else _SEVERITY_ICON.get(severity, "⚪")
+    head = f"{icon} {_cap(severity.upper(), 20)} · {_cap(labels.get('alertname', 'unknown alert'), 80)}"
+    if status == "resolved":
+        head += " · RESOLVED"
+    lines = [head] + ([subtitle] if subtitle else []) + [""]
+
+    is_escalation = "escalation" in labels
+    rows = (
+        ("⚠️" if is_escalation else "📋", "Why" if is_escalation else "Summary", ann.get("summary")),
+        ("🔍", "Diagnosis", ann.get("diagnosis")),
+        ("🛠", "Agent action", ann.get("agent_action")),
+        ("📝", "Details", ann.get("description")),
+        ("👉", "Next", ann.get("next_step")),
+    )
+    for icon_, name, value in rows:
+        if value:
+            lines.append(f"{icon_} {name}: {_cap(value, 400)}")
+    if not is_escalation:
+        context = ", ".join(f"{k}={_cap(labels[k], 80)}" for k in _CONTEXT_LABELS if labels.get(k))
+        if context:
+            lines.append(f"🏷 {context}")
+    return lines
+
+
 def format_human_notification(payload: dict) -> str:
-    """Plain-text summary of an Alertmanager webhook payload for a human."""
+    """
+    Readable Telegram card(s) for an Alertmanager-shaped payload: a severity
+    header per alert, then why a human is needed, the diagnosis, what the agent
+    did, details and the next step (rows without data are omitted).
+    """
     alerts = payload.get("alerts", []) or []
-    title = str(payload.get("title") or "Aether-Guard self-monitoring")[:80]
-    lines = [f"[{str(payload.get('status', 'unknown')).upper()}] {title} "
-             f"({len(alerts)} alert{'s' if len(alerts) != 1 else ''})"]
-    for alert in alerts[:_MAX_HUMAN_ALERTS]:
-        labels = alert.get("labels", {}) or {}
-        # Cap each value: the whole message must stay under Telegram's 4096 chars.
-        shown = " ".join(f"{k}={str(labels[k])[:80]}" for k in _HUMAN_LABELS if k in labels)
-        lines.append(f"- {alert.get('status', '?')}: {shown}")
-        annotations = alert.get("annotations", {}) or {}
-        for key in ("summary", "description"):
-            if annotations.get(key):
-                lines.append(f"  {str(annotations[key])[:400]}")
+    title = _cap(payload.get("title") or "Aether-Guard self-monitoring", 80)
+    if len(alerts) == 1:
+        # The alert line goes first: it is what a phone notification preview shows.
+        lines = _format_alert(alerts[0], subtitle=title)
+    else:
+        lines = [f"{title} · {len(alerts)} alerts"]
+        for alert in alerts[:_MAX_HUMAN_ALERTS]:
+            lines.append("")
+            lines.extend(_format_alert(alert))
     if len(alerts) > _MAX_HUMAN_ALERTS:
-        lines.append(f"... and {len(alerts) - _MAX_HUMAN_ALERTS} more (see Alertmanager)")
+        lines.append("")
+        lines.append(f"… and {len(alerts) - _MAX_HUMAN_ALERTS} more (see Alertmanager)")
     text = "\n".join(lines)
     # Telegram rejects messages over 4096 chars (→ 503, nothing delivered).
     if len(text) > _TELEGRAM_MAX_CHARS:
