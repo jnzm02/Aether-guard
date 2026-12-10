@@ -208,6 +208,11 @@ _RATE_LIMIT_ERRORS: tuple[type[BaseException], ...] = tuple(
 _PROVIDER_API_ERRORS: tuple[type[BaseException], ...] = tuple(
     m.APIError for m in (anthropic, _llm_provider_mod.openai) if m is not None
 )
+# Rejected credentials (401/403): retrying cannot succeed, so fail fast.
+_AUTH_ERRORS: tuple[type[BaseException], ...] = tuple(
+    cls for m in (anthropic, _llm_provider_mod.openai) if m is not None
+    for cls in (m.AuthenticationError, m.PermissionDeniedError)
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # State
@@ -558,6 +563,10 @@ async def _analyze_alert_inner(alert: dict) -> dict[str, Any]:
                 # Phase C: Try RAG investigation graph first, fall back to single-call LLM
                 rag_enabled = os.getenv("RAG_ENABLED", "true").lower() == "true"
 
+                # Set when the provider rejects our credentials: every further
+                # call would fail the same way, so the remaining paths are skipped.
+                auth_error: Exception | None = None
+
                 if rag_enabled:
                     try:
                         from investigation_graph import run_investigation_graph
@@ -580,13 +589,15 @@ async def _analyze_alert_inner(alert: dict) -> dict[str, Any]:
                         llm_span.set_attribute("rag.success", False)
                         llm_span.set_attribute("rag.fallback", True)
                         raw_analysis = None  # Fall through to single-call LLM below
+                        if isinstance(exc, _AUTH_ERRORS):
+                            auth_error = exc
 
                 # Original single-call LLM fallback (V1 path or RAG failure fallback)
                 if raw_analysis is None:
                     user_prompt = build_user_prompt(alert)
-                    last_error: Exception | None = None
+                    last_error: Exception | None = auth_error
 
-                    for attempt in range(1, 4):
+                    for attempt in range(1, 4) if auth_error is None else ():
                         try:
                             raw_analysis = await call_llm(user_prompt, attempt=attempt)
                             rca_method = "llm-assisted"
@@ -599,6 +610,12 @@ async def _analyze_alert_inner(alert: dict) -> dict[str, Any]:
                                 "single_call_llm", "retry", exc,
                                 detail=f"attempt {attempt}: answer rejected")
                             await asyncio.sleep(1)
+                        except _AUTH_ERRORS as exc:
+                            last_error = auth_error = exc
+                            fallbacks.record_fallback(
+                                "single_call_llm", "safe_ignore", exc, reason="llm_error",
+                                detail=f"attempt {attempt}: credentials rejected — not retrying")
+                            break
                         except _RATE_LIMIT_ERRORS as exc:
                             last_error = exc
                             wait = 30
@@ -616,19 +633,27 @@ async def _analyze_alert_inner(alert: dict) -> dict[str, Any]:
 
                     if raw_analysis is None:
                         # All attempts failed — produce a safe fallback record
-                        fallbacks.record_fallback(
-                            "single_call_llm", "safe_ignore", last_error,
-                            detail=f"all 3 attempts failed for alert {alert_id}")
+                        if auth_error is not None:
+                            failure = (f"LLM provider rejected the API key ({type(auth_error).__name__}). "
+                                       "Every LLM analysis fails until the key is fixed; "
+                                       "only rule-matched alerts are diagnosed.")
+                        else:
+                            fallbacks.record_fallback(
+                                "single_call_llm", "safe_ignore", last_error,
+                                detail=f"all 3 attempts failed for alert {alert_id}")
+                            failure = f"All 3 LLM attempts failed: {type(last_error).__name__}: {last_error}"
                         llm_span.set_attribute("llm.success", False)
                         llm_span.set_attribute("llm.error", str(last_error))
                         raw_analysis = {
-                            "analysis":             f"Agent failed to produce analysis after 3 attempts: {last_error}",
-                            "root_cause":           "Unknown — analysis failed",
+                            "analysis":             f"Agent failed to produce analysis: {failure}",
+                            "root_cause":           "unknown",  # a valid category, not prose
+                            "root_cause_detail":    "analysis failed",
                             "confidence":           0.0,
                             "action":               "IGNORE",
-                            "reasoning":            "Defaulting to IGNORE due to analysis failure.",
+                            "reasoning":            f"Defaulting to IGNORE due to analysis failure. {failure}",
                             "slo_impact":           "unknown",
                             "recommended_followup": "Investigate manually — agent could not complete RCA.",
+                            "failure":              "llm_auth" if auth_error is not None else "llm_error",
                         }
                         rca_method = "fallback-error"
 
