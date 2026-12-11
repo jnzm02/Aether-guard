@@ -201,6 +201,14 @@ jobs:
         run: |
           # Create production .env file from secrets
           cat > .env.production << EOF
+          # LLM provider for the agent's RCA path (rules run first and are free).
+          # Prod uses OpenAI; switch back with the repo variable LLM_PROVIDER=anthropic
+          # (Settings → Secrets and variables → Actions → Variables) and redeploy.
+          # OPENAI_MODEL is a repo variable too, so the model can change without a PR.
+          # The OpenAI path sends max_tokens: use a chat model that accepts it.
+          LLM_PROVIDER=${{ vars.LLM_PROVIDER || 'openai' }}
+          OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL=${{ vars.OPENAI_MODEL || 'gpt-4o-mini' }}
           ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}
           REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }}
           CLAUDE_MODEL=claude-sonnet-4-5-20250929
