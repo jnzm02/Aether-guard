@@ -29,6 +29,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from alert_summary import send_daily_summary, send_telegram_message
+from watchdog import Watchdog
 import tracing  # OpenTelemetry setup
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
@@ -57,6 +58,11 @@ TARGET_CONTAINER   = os.getenv("TARGET_CONTAINER",   "target-service")
 MAX_QUEUE_SIZE     = int(os.getenv("MAX_QUEUE_SIZE", "500"))
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID   = os.getenv("TELEGRAM_CHAT_ID",   "")
+# Dead man's switch for Prometheus → Alertmanager (see watchdog.py). Off unless
+# set: only deployments that route the Watchdog alert to /watchdog enable it
+# (docker compose does; the k8s manifests do not yet).
+WATCHDOG_TIMEOUT_SECONDS = float(os.getenv("WATCHDOG_TIMEOUT_SECONDS", "0"))
+watchdog = Watchdog(WATCHDOG_TIMEOUT_SECONDS)
 
 # ────────────────────────────────────────────────────────────────────────────
 # App
@@ -104,6 +110,25 @@ async def send_daily_summary_job() -> None:
     await send_daily_summary(alert_queue, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 
 
+async def _tell_humans(message: str) -> bool:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        log.error("Watchdog message NOT delivered (Telegram not configured):\n%s", message)
+        return False
+    return await send_telegram_message(message, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, parse_mode=None)
+
+
+async def watchdog_check_job() -> None:
+    """Every minute: report once if Watchdog heartbeats have stopped."""
+    message = watchdog.check()
+    if message is None:
+        return
+    log.error("Monitoring pipeline silent: no Watchdog heartbeat for %.0fs", WATCHDOG_TIMEOUT_SECONDS)
+    # Retry next minute if Telegram is configured but the send failed; when it is
+    # not configured, the ERROR log above is all we can do (don't repeat it).
+    if not await _tell_humans(message) and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        watchdog.delivery_failed()
+
+
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
     """Manage application lifecycle — start/stop scheduler."""
@@ -115,6 +140,9 @@ async def lifespan(app_instance: FastAPI):
     scheduler.add_job(send_daily_summary_job, "cron", hour=12, minute=0, second=0)
     scheduler.start()
     log.info("⏰ Daily summary scheduler started (12:00 UTC)")
+    if watchdog.enabled:
+        scheduler.add_job(watchdog_check_job, "interval", minutes=1)
+        log.info("🐕 Watchdog armed: expecting a heartbeat at least every %.0fs", WATCHDOG_TIMEOUT_SECONDS)
 
     yield  # App is running
 
@@ -484,6 +512,25 @@ async def notify_humans(request: Request):
     if not await send_telegram_message(message, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, parse_mode=None):
         raise HTTPException(status_code=503, detail="human notification delivery failed")
     return {"status": "delivered", "alerts": len(payload.get("alerts", []) or [])}
+
+
+@app.post(
+    "/watchdog",
+    tags=["alertmanager"],
+    summary="Heartbeat from the always-firing Watchdog alert (dead man's switch)",
+)
+async def watchdog_heartbeat():
+    """
+    Alertmanager delivers the Watchdog alert here every 5 minutes. Nothing is
+    enqueued. If heartbeats stop, the listener's 1-minute check tells a human
+    that Prometheus/Alertmanager is down; the first heartbeat after that sends
+    a recovery message.
+    """
+    recovery = watchdog.beat()
+    if recovery:
+        log.info("Watchdog heartbeats resumed")
+        await _tell_humans(recovery)
+    return {"status": "ok", "beats": watchdog.beats, "enabled": watchdog.enabled}
 
 
 @app.get(

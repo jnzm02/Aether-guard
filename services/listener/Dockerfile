@@ -6,7 +6,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY listener.py alert_summary.py tracing.py .
+# Every top-level module (not tests/). Listing files by name broke prod when
+# watchdog.py was added and silently left out of the image.
+COPY *.py .
 
 EXPOSE 8081
 

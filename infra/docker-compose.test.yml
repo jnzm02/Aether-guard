@@ -15,7 +15,7 @@ services:
       context: ..
       dockerfile: services/target-service/Dockerfile
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - PORT=8080
       - POSTGRES_URL=postgres://testuser:testpass@postgres:5432/testdb

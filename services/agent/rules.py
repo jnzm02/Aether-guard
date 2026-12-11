@@ -63,6 +63,20 @@ GOROUTINE_LEAK_BASELINE_MULTIPLIER = float(
 HEAP_LEAK_SLOPE_THRESHOLD = float(
     os.getenv("HEAP_LEAK_SLOPE_THRESHOLD", "166666.67")  # 10 MB/min = 166666.67 bytes/sec
 )
+# MEMORY_LEAK Gate 1: retained leak bytes before the rule engages. Defaults to the
+# MemorySaturationWarning alert threshold (aether_guard_chaos_memleak_bytes_allocated
+# > 104857600 in slo_alerts.yml). It used to be 1 GB, so every alert between 100 MiB
+# and 1 GB skipped the rules and went to the LLM: in prod a ~110 MB leak re-fired
+# for days and each delivery was a paid LLM call that ended in IGNORE.
+MEMORY_LEAK_MIN_BYTES = float(os.getenv("MEMORY_LEAK_MIN_BYTES", str(100 * 1024 * 1024)))
+# "Flat" for the plateau verdict: at most 10% of the leak slope threshold
+# (1 MB/min by default). Between that and the leak threshold the trend is
+# undecided and goes to the LLM — a slow leak must not be silently IGNOREd.
+MEMORY_LEAK_PLATEAU_MAX_SLOPE_FRACTION = 0.1
+# Confidence of the "leak stopped growing" verdict: high enough to resolve the
+# alert from the rules (agent.py short-circuits at >= 0.85) — its action is IGNORE,
+# so it can never cause a remediation.
+MEMORY_LEAK_PLATEAU_CONFIDENCE = 0.86
 
 # ScaleOutWithoutLoad: per-pod heap growth that counts as a leak (bytes/sec).
 # Lower than HEAP_LEAK_SLOPE_THRESHOLD: autoscaled pods are small (the k8s
@@ -220,8 +234,13 @@ class RuleEngine:
         if rule:
             return rule
 
+        # A leak that stopped growing is a last-resort verdict (IGNORE): every other
+        # rule still gets its chance to explain the alert first.
+        plateau = None
         rule = await self._check_memory_leak(alert_name, metrics, logs)
-        if rule:
+        if rule and rule.rule_name == "MEMORY_LEAK_PLATEAU":
+            plateau = rule
+        elif rule:
             return rule
 
         rule = await self._check_cpu_saturation(alert_name, metrics)
@@ -255,6 +274,9 @@ class RuleEngine:
         rule = await self._check_goroutine_leak(alert_name, metrics, logs)
         if rule:
             return rule
+
+        if plateau:
+            return plateau
 
         # No rule matched → ambiguous, needs LLM
         log.info("No rule matched for alert %s — escalating to LLM", alert_name)
@@ -506,13 +528,20 @@ class RuleEngine:
         from load-driven increases (rise then stabilize). Falls back to static
         threshold if Prometheus is unavailable.
 
+        Retained leak that has stopped growing (heap flat, enough samples):
+        MEMORY_LEAK_PLATEAU, action IGNORE — a deterministic answer instead of an
+        LLM call, and no automatic restart for a leak that is not getting worse.
+
         Configuration:
-        - Static threshold: 1GB (fallback when Prometheus unavailable)
+        - Gate 1: MEMORY_LEAK_MIN_BYTES (default 100 MiB = the alert threshold)
         - Slope threshold: 10 MB/min (configurable via HEAP_LEAK_SLOPE_THRESHOLD)
         """
         from trend_analysis import TrendClassifier
 
-        is_memory_alert = "Memory" in alert_name or "Saturation" in alert_name
+        # Memory alerts only. A bare "Saturation" used to qualify too, which let a
+        # CPU-saturation alert with a stale retained leak be diagnosed as a memory
+        # leak (and pre-empt the CPU/GC/traffic rules).
+        is_memory_alert = "Memory" in alert_name
         if not is_memory_alert:
             return None
 
@@ -521,7 +550,7 @@ class RuleEngine:
             return None
 
         # Gate 1: Absolute threshold (prevents false positive on normal baseline)
-        STATIC_THRESHOLD = 1_000_000_000  # 1GB
+        STATIC_THRESHOLD = MEMORY_LEAK_MIN_BYTES
         if memory_usage < STATIC_THRESHOLD:
             return None
 
@@ -551,20 +580,43 @@ class RuleEngine:
             )
 
             if not trend.is_rising:
-                # Memory is high but stable → legitimate load, not a leak
-                log.debug(
-                    "Memory usage is elevated (%.2f GB) but stable (slope=%.2f MB/min) — not a leak",
-                    memory_usage / 1e9,
-                    (trend.slope * 60) / 1e6,
+                # Only call it "flat" with real evidence: enough samples and a slope
+                # below the leak threshold. Too little data, or a noisy climb (slope
+                # high but a poor fit), stays undecided → the LLM path, as before.
+                flat_limit = HEAP_LEAK_SLOPE_THRESHOLD * MEMORY_LEAK_PLATEAU_MAX_SLOPE_FRACTION
+                if trend.data_points < 3 or abs(trend.slope) > flat_limit:
+                    log.debug(
+                        "Memory elevated (%.2f GB) but trend inconclusive (points=%d, slope=%.2f MB/min)",
+                        memory_usage / 1e9, trend.data_points, (trend.slope * 60) / 1e6,
+                    )
+                    return None
+                retained_mb = memory_usage / 1e6
+                slope_mb = (trend.slope * 60) / 1e6
+                return RuleMatch(
+                    matched=True,
+                    rule_name="MEMORY_LEAK_PLATEAU",
+                    root_cause=RootCauseCategory.MEMORY_LEAK,
+                    confidence=MEMORY_LEAK_PLATEAU_CONFIDENCE,
+                    evidence=[
+                        f"Retained leak: {retained_mb:.0f} MB (alert threshold {STATIC_THRESHOLD / 1e6:.0f} MB)",
+                        f"Heap flat over {trend.window_duration_sec / 60:.0f}min "
+                        f"(slope {slope_mb:.2f} MB/min, {trend.data_points} samples)",
+                    ] + memory_warnings[:2],
+                    recommended_action="IGNORE",
+                    reasoning=(
+                        f"{retained_mb:.0f} MB of leaked memory is still retained, but the heap has been flat "
+                        f"for {trend.window_duration_sec / 60:.0f} minutes ({slope_mb:.2f} MB/min): the leak "
+                        "is not growing, so no automatic restart. The memory is only reclaimed by a restart "
+                        "(or /chaos/reset for injected leaks); schedule one if the retained amount matters."
+                    ),
                 )
-                return None
 
             # Trend-based match (high confidence)
             confidence = 0.88
             signals = [
                 f"Memory rising from {trend.start_value / 1e9:.2f} GB → {trend.end_value / 1e9:.2f} GB "
                 f"over {trend.window_duration_sec / 60:.0f}min (slope: {(trend.slope * 60) / 1e6:.1f} MB/min)",
-                f"Current memory: {memory_usage / 1e9:.2f} GB (threshold: {STATIC_THRESHOLD / 1e9:.0f} GB)",
+                f"Current memory: {memory_usage / 1e9:.2f} GB (threshold: {STATIC_THRESHOLD / 1e6:.0f} MB)",
                 f"Trend confidence: {trend.confidence:.2f} (R² fit)",
             ]
 
@@ -592,7 +644,7 @@ class RuleEngine:
 
             # FALLBACK: Static threshold logic (lower confidence)
             signals = [
-                f"Memory usage: {memory_usage / 1e9:.2f} GB (threshold: {STATIC_THRESHOLD / 1e9:.0f} GB)",
+                f"Memory usage: {memory_usage / 1e9:.2f} GB (threshold: {STATIC_THRESHOLD / 1e6:.0f} MB)",
                 "MemorySaturation alert fired",
             ]
 

@@ -58,4 +58,20 @@ class MetricsScrapeTest {
         assertThat(scrape).contains("process_cpu_seconds_total");
         assertThat(scrape).contains("process_open_fds");
     }
+
+    @Test
+    void probedUrlsDoNotBecomeLabelValues() {
+        for (String probe : new String[]{"/.env", "/wp-login.php", "/admin/config.php", "/api/users/../../etc"}) {
+            rest.getForEntity(probe, String.class);
+        }
+        rest.getForObject("/api/users", String.class);
+
+        // Only the service's own HTTP meters (the test client records its own,
+        // with raw URIs, which is not what Prometheus scrapes in prod).
+        String served = String.join("\n", rest.getForObject("/metrics", String.class).lines()
+                .filter(l -> l.startsWith("aether_guard_http_")).toList());
+        assertThat(served).contains("path=\"/api/users\"");
+        assertThat(served).doesNotContain(".env").doesNotContain("wp-login").doesNotContain("config.php")
+                .doesNotContain("/etc");
+    }
 }
