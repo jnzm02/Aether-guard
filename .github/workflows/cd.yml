@@ -15,6 +15,14 @@ on:
           - production
           - staging
 
+# One deployment at a time. Merging several PRs back-to-back used to start
+# parallel deploys that restarted each other's containers, failed every health
+# check and fired concurrent rollbacks (Dec 2026). Runs now queue; GitHub keeps
+# only the newest pending run, so the latest commit is what ends up deployed.
+concurrency:
+  group: deploy-${{ github.event.inputs.environment || 'production' }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ${{ secrets.DOCKER_REGISTRY }}
   IMAGE_TAG: ${{ github.sha }}
@@ -384,18 +392,24 @@ jobs:
 
             # Restore previous docker-compose state
             cd infra
+            # Same compose files as deploy.sh: without the prod overlay, compose
+            # falls back to stale local aether-guard/*:latest images and drops the
+            # prod memory limits (this happened in the Dec 2026 rollback).
+            COMPOSE_FILES="-f docker-compose.yml"
+            [ -f docker-compose.prod.yml ] && COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.prod.yml"
 
-            # Clean up thoroughly to avoid container name conflicts
-            docker compose down --remove-orphans
-            docker ps -a --filter "name=redis" --filter "name=postgres" --filter "name=agent" \
-                --filter "name=tempo" --filter "name=grafana" --filter "name=prometheus" \
-                --filter "name=alertmanager" --filter "name=listener" --filter "name=target-service" \
-                --filter "name=event-tracker" --format "{{.ID}}" | xargs -r docker rm -f 2>/dev/null || true
+            docker compose $COMPOSE_FILES down --remove-orphans
+            # Remove leftovers by EXACT name. The old `docker ps --filter "name=redis" ...`
+            # matched substrings, so it also force-removed other projects on this
+            # server (kzgpt-redis-1, kzgpt-postgres-1) during the Dec 2026 rollback.
+            for c in redis postgres agent tempo grafana prometheus alertmanager listener target-service event-tracker; do
+              docker rm -f "$c" >/dev/null 2>&1 || true
+            done
 
-            docker compose up -d
+            docker compose $COMPOSE_FILES up -d
 
             echo "✅ Rollback complete. Verify services:"
-            docker compose ps
+            docker compose $COMPOSE_FILES ps
           EOF
 
       - name: Send Telegram notification - Rollback complete
