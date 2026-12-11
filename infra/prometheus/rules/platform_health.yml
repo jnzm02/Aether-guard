@@ -1,0 +1,61 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Monitoring-pipeline health (not rendered from a template: static rules).
+#
+# Dec 2026: prod Prometheus OOM-looped for days (2,700+ restarts) because
+# event-tracker labelled metrics with raw URL paths and internet scanners
+# created a new series per probed URL. Nothing alerted, because the thing that
+# alerts was the thing that was down. These rules close that gap:
+#   - Watchdog: an always-firing heartbeat. The listener expects it every few
+#     minutes and messages a human when it stops (Prometheus or Alertmanager
+#     down/looping) — a dead man's switch.
+#   - Cardinality / memory: catch the cause before the OOM.
+# Both carry component="aether-guard-platform", which Alertmanager routes to
+# humans (never to the agent).
+# ─────────────────────────────────────────────────────────────────────────────
+groups:
+  - name: aether_guard_platform_health
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+          component: aether-guard-watchdog
+        annotations:
+          summary: "Heartbeat: the Prometheus → Alertmanager pipeline is working."
+          description: >
+            Always firing on purpose. Alertmanager sends it to the listener's
+            /watchdog endpoint every few minutes; if it stops arriving, the
+            listener notifies a human that alerting itself is down.
+
+      # Head series is what Prometheus holds in memory. Our stack needs a few
+      # thousand; tens of thousands means a label with unbounded values.
+      - alert: PrometheusHighCardinality
+        expr: prometheus_tsdb_head_series{job="prometheus"} > 50000
+        for: 15m
+        labels:
+          severity: warning
+          component: aether-guard-platform
+        annotations:
+          summary: "Prometheus holds {{ $value | humanize }} series in memory"
+          description: >
+            Series count is far above this stack's normal few thousand, which
+            usually means a metric label takes unbounded values (raw URL paths,
+            user IDs). Find it with:
+            topk(10, count by (__name__, job) ({__name__=~".+"})).
+            Left alone, Prometheus grows until it hits its memory limit and
+            OOM-loops.
+
+      # Prod caps Prometheus at 1 GiB (docker-compose.prod.yml).
+      - alert: PrometheusMemoryHigh
+        expr: process_resident_memory_bytes{job="prometheus"} > 800 * 1024 * 1024
+        for: 15m
+        labels:
+          severity: warning
+          component: aether-guard-platform
+        annotations:
+          summary: "Prometheus is using {{ $value | humanize1024 }}B of memory"
+          description: >
+            Prometheus is near its 1 GiB production memory limit. Above it, the
+            kernel OOM-kills it, and the restart replays an ever-growing WAL,
+            which can loop forever. Check PrometheusHighCardinality and
+            prometheus_tsdb_head_series.

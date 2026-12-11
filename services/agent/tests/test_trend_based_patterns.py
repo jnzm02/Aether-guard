@@ -95,7 +95,11 @@ class TestMemoryLeakTrendBased:
         with patch("trend_analysis.TrendClassifier.analyze_metric", new=mock_analyze_metric):
             result = await engine.analyze(alert, metrics, logs)
 
-        assert result is None, "Should not match when memory is high but stable"
+        # High but flat: a deterministic "leak stopped growing" verdict — never a
+        # RESTART, and resolved by the rules instead of a paid LLM call.
+        assert result is not None and result.rule_name == "MEMORY_LEAK_PLATEAU"
+        assert result.recommended_action == "IGNORE"
+        assert result.confidence >= 0.85
 
     @pytest.mark.asyncio
     async def test_memory_leak_fallback_to_static_on_prometheus_failure(self, engine):
@@ -327,7 +331,7 @@ class TestFastPathOrdering:
         # Just verify the async patterns don't break synchronous fast-path
 
         alert = {"labels": {"alertname": "MemorySaturation"}}
-        metrics = {"memleak_bytes_allocated": 500_000_000}  # Below threshold
+        metrics = {"memleak_bytes_allocated": 50_000_000}  # Below the 100 MiB threshold
         logs = []
 
         # Should quickly return None (no match) without calling Prometheus
