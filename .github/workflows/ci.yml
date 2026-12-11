@@ -149,6 +149,16 @@ jobs:
       - name: Check Alertmanager config
         run: amtool check-config infra/alertmanager/alertmanager.yml
 
+      - name: Test platform-health rules + routing
+        run: |
+          promtool check rules infra/prometheus/rules/platform_health.yml
+          promtool test rules infra/prometheus/rules/tests/*_test.yml
+          AM=infra/alertmanager/alertmanager.yml
+          test "$(amtool config routes test --config.file=$AM alertname=Watchdog severity=none component=aether-guard-watchdog)" = "aether-guard-watchdog"
+          test "$(amtool config routes test --config.file=$AM alertname=PrometheusHighCardinality severity=warning component=aether-guard-platform)" = "aether-guard-humans"
+          test "$(amtool config routes test --config.file=$AM alertname=AetherGuardInvestigationFallback severity=warning component=aether-guard-agent)" = "aether-guard-humans"
+          test "$(amtool config routes test --config.file=$AM alertname=SLOLatencyP99Breach severity=critical service=target-service)" = "aether-guard-listener"
+
       - name: Check + unit-test Kubernetes autoscaler alert rules
         run: |
           promtool check rules k8s/rules/autoscaler_alerts.yml
