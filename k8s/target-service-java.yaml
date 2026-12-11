@@ -105,7 +105,8 @@ spec:
       protocol: TCP
   type: ClusterIP
 ---
-# HPA — scale on CPU/memory. JVM warm-up makes CPU-based scaling coarse; in
+# HPA — scale on CPU only (never memory: the JVM heap grows to -Xmx by design,
+# and a leak would just add leaking pods). JVM warm-up makes CPU scaling coarse; in
 # production add a Prometheus-Adapter custom metric (e.g. request rate).
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
