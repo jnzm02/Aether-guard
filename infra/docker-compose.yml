@@ -9,6 +9,12 @@
 #   agent           :8082   AI SRE Agent (Claude-powered RCA)
 #
 # Secrets: copy .env.example → .env and fill in ANTHROPIC_API_KEY
+#
+# Ports are published on 127.0.0.1 only (Grafana :3001 is the exception).
+# Docker-published ports bypass ufw, so a plain "9090:9090" is reachable from
+# the internet even when the firewall denies it — exposing Prometheus's admin
+# API, unauthenticated Redis/Postgres and the chaos endpoints. On a server, use
+# an SSH tunnel:  ssh -L 9090:localhost:9090 user@host
 # ─────────────────────────────────────────────────────────────────────────────
 version: "3.9"
 
@@ -41,7 +47,7 @@ services:
     image: aether-guard/target-service:latest
     container_name: target-service
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - PORT=8080
     restart: unless-stopped
@@ -61,7 +67,7 @@ services:
     image: prom/prometheus:v2.48.0
     container_name: prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/rules:/etc/prometheus/rules:ro  # Rules pre-rendered, can be read-only
@@ -70,6 +76,8 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--storage.tsdb.retention.time=7d"
+      # Hard cap on disk too: whichever limit is hit first wins.
+      - "--storage.tsdb.retention.size=3GB"
       - "--web.enable-lifecycle"
       - "--web.enable-admin-api"
     restart: unless-stopped
@@ -87,7 +95,7 @@ services:
     image: prom/alertmanager:v0.26.0
     container_name: alertmanager
     ports:
-      - "9093:9093"
+      - "127.0.0.1:9093:9093"
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     command:
@@ -109,11 +117,13 @@ services:
     image: aether-guard/listener:latest
     container_name: listener
     ports:
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       - PROMETHEUS_URL=http://prometheus:9090
       - TARGET_CONTAINER=target-service
       - MAX_QUEUE_SIZE=500
+      # Dead man's switch: Alertmanager sends the Watchdog heartbeat every 5m.
+      - WATCHDOG_TIMEOUT_SECONDS=900
     env_file:
       - ../.env
     volumes:
@@ -197,7 +207,7 @@ services:
     image: aether-guard/agent:latest
     container_name: agent
     ports:
-      - "8082:8082"
+      - "127.0.0.1:8082:8082"
     env_file:
       - ../.env        # loads ANTHROPIC_API_KEY, VOYAGE_API_KEY, REDIS_PASSWORD + optional overrides
     environment:
@@ -238,7 +248,7 @@ services:
     image: aether-guard/event-tracker:latest
     container_name: event-tracker
     ports:
-      - "8083:8083"
+      - "127.0.0.1:8083:8083"
     environment:
       - PORT=8083
       - GITHUB_TOKEN=${GITHUB_TOKEN}  # Optional: raises rate limit 60→5000/hour
@@ -259,9 +269,9 @@ services:
     image: grafana/tempo:2.3.1
     container_name: tempo
     ports:
-      - "3200:3200"  # Tempo HTTP API
-      - "4317:4317"  # OTLP gRPC
-      - "4318:4318"  # OTLP HTTP
+      - "127.0.0.1:3200:3200"  # Tempo HTTP API
+      - "127.0.0.1:4317:4317"  # OTLP gRPC
+      - "127.0.0.1:4318:4318"  # OTLP HTTP
     volumes:
       - ./tempo/tempo.yaml:/etc/tempo.yaml:ro
       - tempo_data:/tmp/tempo
