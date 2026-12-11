@@ -141,7 +141,7 @@ async def test_sends_to_listener_and_records_it(monkeypatch):
     labels = payload["alerts"][0]["labels"]
     assert labels["escalation"] == "remediation_failed"
     assert labels["alertname"] == "HighErrorRate"
-    assert "SCALE is not supported" in payload["alerts"][0]["annotations"]["summary"]
+    assert "SCALE is not supported" in payload["alerts"][0]["annotations"]["agent_action"]
     assert payload["title"] == "Aether-Guard escalation"
 
 
@@ -284,4 +284,50 @@ def test_policy_block_reason_is_included():
         action="IGNORE", policy_blocked=True, reasoning="x" * 1000,
         policy_decision={"reason": "ROLLBACK forbidden for memory_leak"}),
         "policy_blocked", dry_run=True)
-    assert "ROLLBACK forbidden for memory_leak" in payload["alerts"][0]["annotations"]["summary"]
+    assert "ROLLBACK forbidden for memory_leak" in payload["alerts"][0]["annotations"]["agent_action"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Message content: written for a person
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_every_reason_has_human_text():
+    for reason in escalation.REASONS:
+        headline, next_step = escalation.REASON_TEXT[reason]
+        assert headline and next_step
+
+
+def _ann(analysis, reason="dry_run_recommendation", dry_run=True):
+    return escalation.build_payload(analysis, reason, dry_run=dry_run)["alerts"][0]["annotations"]
+
+
+def test_failed_analysis_has_no_fake_diagnosis_or_action():
+    ann = _ann(base(action="IGNORE", root_cause="unknown", rca_method="fallback-error", confidence=0.0,
+                    remediation={"executed": False, "outcome": "dry_run", "container": "target-service",
+                                 "reason": "DRY_RUN=true — IGNORE would have been executed"}),
+               "analysis_failed")
+    assert ann["diagnosis"] == "not available (analysis failed)"
+    assert ann["agent_action"] == "None"  # not "IGNORE would have been executed"
+    assert ann["summary"] == "The agent could not diagnose this alert"
+    assert "LLM access" in ann["next_step"]
+
+
+def test_dry_run_recommendation_says_what_would_happen():
+    ann = _ann(base(action="RESTART", root_cause="memory_leak", confidence=0.88,
+                    remediation={"executed": False, "outcome": "dry_run", "container": "target-service"}))
+    assert ann["agent_action"] == "Would RESTART target-service (DRY_RUN: nothing executed)"
+    assert ann["diagnosis"] == "memory leak · 88% confidence · via rules"
+
+
+def test_policy_block_and_rollback_are_spelled_out():
+    ann = _ann(base(action="IGNORE", policy_blocked=True,
+                    policy_decision={"reason": "Action SCALE is forbidden for memory_leak"},
+                    auto_rollback={"executed": False, "outcome": "blocked", "reason": "needs approval"}),
+               "policy_blocked")
+    assert ann["agent_action"].startswith("None (blocked by policy: Action SCALE is forbidden")
+    assert "Rollback: blocked (needs approval)" in ann["agent_action"]
+
+
+def test_rag_method_is_readable():
+    ann = _ann(base(rca_method="rag-investigation", root_cause="bad_deployment", confidence=0.7))
+    assert ann["diagnosis"].endswith("via LLM + past incidents")
