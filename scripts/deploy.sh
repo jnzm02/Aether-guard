@@ -316,18 +316,25 @@ rollback() {
     fi
 
     # Restart services with previous configuration
+    COMPOSE_FILES="-f docker-compose.yml"
+    if [ -f "docker-compose.prod.yml" ]; then
+        COMPOSE_FILES="-f docker-compose.yml -f docker-compose.prod.yml"
+    fi
+
     log_info "Stopping current containers..."
-    docker compose down --remove-orphans
+    docker compose ${COMPOSE_FILES} down --remove-orphans
 
     # Extra cleanup to handle container name conflicts
     log_info "Cleaning up any leftover containers..."
-    docker ps -a --filter "name=redis" --filter "name=postgres" --filter "name=agent" \
-        --filter "name=tempo" --filter "name=grafana" --filter "name=prometheus" \
-        --filter "name=alertmanager" --filter "name=listener" --filter "name=target-service" \
-        --filter "name=event-tracker" --format "{{.ID}}" | xargs -r docker rm -f 2>/dev/null || true
+    # Remove leftovers by EXACT name. The old `docker ps --filter "name=redis" ...`
+    # matched substrings, so it also force-removed other projects on this
+    # server (kzgpt-redis-1, kzgpt-postgres-1) during the Dec 2026 rollback.
+    for c in redis postgres agent tempo grafana prometheus alertmanager listener target-service event-tracker; do
+      docker rm -f "$c" >/dev/null 2>&1 || true
+    done
 
     log_info "Starting previous version..."
-    docker compose up -d
+    docker compose ${COMPOSE_FILES} up -d
 
     log_error "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     log_error "Rollback complete. System restored to previous state."
