@@ -20,6 +20,11 @@ log = logging.getLogger(__name__)
 
 # Configuration
 TARGET_CONTAINER = os.getenv("TARGET_CONTAINER", "target-service")
+MONITORED_JOB = os.getenv("MONITORED_JOB", "target-service")
+
+# Root causes whose fix is "restart the process": verification checks that the
+# leaked resource actually reset, not error rate / latency.
+LEAK_ROOT_CAUSES = {"memory_leak": "heap_bytes", "goroutine_leak": "goroutines"}
 
 
 @dataclass
@@ -32,13 +37,34 @@ class MetricsSnapshot:
     request_rate_5m: Optional[float]
     memory_usage_bytes: Optional[float]
     cpu_usage_percent: Optional[float]
+    # Runtime signals (metric_profiles: Go goroutines/heap, JVM threads/heap);
+    # max over instances, so one leaking pod is enough to show.
+    heap_bytes: Optional[float] = None
+    goroutines: Optional[float] = None
+    # Newest process start (unix seconds) among instances: proves a restart happened.
+    process_start: Optional[float] = None
 
     def __repr__(self) -> str:
+        def fmt(value, spec):  # missing data is normal; repr must never raise
+            return "n/a" if value is None else format(value, spec)
         return (
-            f"MetricsSnapshot(error_rate={self.error_rate_5m:.2%}, "
-            f"p99={self.latency_p99_5m:.3f}s, "
-            f"rps={self.request_rate_5m:.1f})"
+            f"MetricsSnapshot(error_rate={fmt(self.error_rate_5m, '.2%')}, "
+            f"p99={fmt(self.latency_p99_5m, '.3f')}s, "
+            f"rps={fmt(self.request_rate_5m, '.1f')})"
         )
+
+
+def _runtime_queries() -> dict[str, str]:
+    """PromQL for the leak signals under the monitored runtime (absent → skipped)."""
+    from metric_profiles import metric_expr
+    queries = {}
+    for key, signal in (("heap_bytes", "heap_alloc_bytes"), ("goroutines", "goroutine_count")):
+        expr = metric_expr(signal, MONITORED_JOB)
+        if expr:
+            queries[key] = f"max({expr})"
+    # Exported by both Go (client_golang) and JVM (Micrometer) processes.
+    queries["process_start"] = f'max(process_start_time_seconds{{job="{MONITORED_JOB}"}})'
+    return queries
 
 
 @dataclass
@@ -81,6 +107,7 @@ class VerificationEngine:
     # Improvement thresholds (how much better must metrics get?)
     _MIN_ERROR_RATE_IMPROVEMENT = 0.5   # Error rate must drop by ≥50%
     _MIN_LATENCY_IMPROVEMENT = 0.3      # Latency must drop by ≥30%
+    _MIN_LEAK_RESET = 0.5               # Leaked resource must drop by ≥50% after a restart
 
     def __init__(self, prometheus_url: str = "http://prometheus:9090"):
         self.prometheus_url = prometheus_url
@@ -111,6 +138,7 @@ class VerificationEngine:
             "request_rate_5m": "rate(aether_guard_http_requests_total[5m])",
             "memory_usage_bytes": f"container_memory_usage_bytes{{name='{TARGET_CONTAINER}'}}",
             "cpu_usage_percent": f"rate(container_cpu_usage_seconds_total{{name='{TARGET_CONTAINER}'}}[5m]) * 100",
+            **_runtime_queries(),
         }
 
         values = {}
@@ -134,6 +162,7 @@ class VerificationEngine:
         metrics_before: MetricsSnapshot,
         alert_type: str,
         wait_seconds: int = 120,
+        root_cause: Optional[str] = None,
     ) -> VerificationResult:
         """
         Verify that remediation improved metrics.
@@ -142,6 +171,7 @@ class VerificationEngine:
             metrics_before: Snapshot captured before remediation
             alert_type: Type of alert that triggered remediation (e.g., "SLOErrorBudgetBurn")
             wait_seconds: How long to wait before checking (default 2 minutes)
+            root_cause: RCA root cause; a leak is verified by its leaked resource
 
         Returns:
             VerificationResult with success/failure and rollback recommendation
@@ -159,6 +189,10 @@ class VerificationEngine:
         await asyncio.sleep(wait_seconds)
 
         metrics_after = await self.capture_snapshot()
+
+        # A leak fix (restart) is judged by whether the leaked resource reset.
+        if root_cause in LEAK_ROOT_CAUSES:
+            return self._verify_leak_cleared(metrics_before, metrics_after, root_cause)
 
         # Analyze improvement based on alert type
         if "Error" in alert_type or "Availability" in alert_type:
@@ -270,6 +304,55 @@ class VerificationEngine:
             reason=reason,
             should_rollback=should_rollback,
         )
+
+    def _verify_leak_cleared(
+        self,
+        before: MetricsSnapshot,
+        after: MetricsSnapshot,
+        root_cause: str,
+    ) -> VerificationResult:
+        """
+        After restarting for a leak: did the leaked resource reset?
+
+        - Errors or latency got worse → failure, rollback recommended (policy
+          decides whether that may happen automatically).
+        - Leaked resource dropped ≥50% → success.
+        - It did not → failure without rollback: the restart did not clear it,
+          and shipping other code would not either; a human must look.
+        - Signal unavailable → inconclusive (never rollback on missing data).
+        """
+        def result(success, reason, rollback=False):
+            return VerificationResult(success=success, improved=success, metrics_before=before,
+                                      metrics_after=after, reason=reason, should_rollback=rollback)
+
+        regressions = []
+        if before.error_rate_5m is not None and after.error_rate_5m is not None \
+                and after.error_rate_5m > max(before.error_rate_5m * 1.1, 0.001):
+            regressions.append(f"error rate {before.error_rate_5m:.2%} → {after.error_rate_5m:.2%}")
+        if before.latency_p99_5m is not None and after.latency_p99_5m is not None \
+                and after.latency_p99_5m > before.latency_p99_5m * 1.2:
+            regressions.append(f"p99 {before.latency_p99_5m:.3f}s → {after.latency_p99_5m:.3f}s")
+        if regressions:
+            return result(False, f"Metrics regressed after restart: {', '.join(regressions)}", rollback=True)
+
+        # Only the leaked resource itself counts: goroutines dropping says
+        # nothing about a heap leak, and vice versa.
+        field = LEAK_ROOT_CAUSES[root_cause]
+        label = "goroutines/threads" if field == "goroutines" else "heap"
+        b, a = getattr(before, field), getattr(after, field)
+        if b is None or a is None or b <= 0:
+            return result(False, f"Cannot verify {root_cause}: no {label} data before and after")
+        shown = (lambda v: f"{v:.0f}") if field == "goroutines" else (lambda v: f"{v / 1e6:.0f} MB")
+        change = f"{label} {shown(b)} → {shown(a)}"
+        if a > b * (1 - self._MIN_LEAK_RESET):
+            return result(False, f"Restart did not clear the leak: {change}")
+        # A drop alone can be noise (JVM heap is a GC sawtooth): require proof
+        # that the process actually restarted.
+        if before.process_start is None or after.process_start is None:
+            return result(False, f"Cannot confirm a restart (no process_start_time_seconds); {change}")
+        if after.process_start <= before.process_start:
+            return result(False, f"No restart observed (process start time unchanged); {change}")
+        return result(True, f"Leak cleared by restart: {change}")
 
     def _verify_generic_improvement(
         self,

@@ -36,6 +36,7 @@ log = logging.getLogger("aether-guard.escalation")
 
 # Why a human must look, highest priority first. Fixed set → safe metric label.
 REASONS = (
+    "rollback_not_executed",         # acted, metrics got worse, undo blocked/skipped/failed
     "rolled_back",                   # acted, metrics did not improve, rolled back
     "verification_failed",           # acted, could not confirm the fix
     "unapproved_high_risk_action",   # approval gate is a demo stub: action ran unapproved
@@ -82,8 +83,14 @@ def escalation_reason(analysis: dict[str, Any], *, confidence_threshold: float) 
     """Return why a human must look at this incident, or None if the agent handled it."""
     if analysis.get("rca_method") == "self-alert-skipped":
         return None  # Alertmanager already routes these to humans
-    if analysis.get("auto_rollback"):
-        return "rolled_back"
+    auto_rollback = analysis.get("auto_rollback")
+    if auto_rollback:
+        # Only a rollback that actually ran counts; a blocked or skipped one
+        # means the change that made things worse is still in place.
+        if (isinstance(auto_rollback, dict) and auto_rollback.get("executed")
+                and auto_rollback.get("outcome") == "success"):
+            return "rolled_back"
+        return "rollback_not_executed"
     verification = analysis.get("verification")
     if (verification and not verification.get("success")) or analysis.get("verification_error"):
         return "verification_failed"

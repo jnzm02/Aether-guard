@@ -54,6 +54,7 @@ def test_incident_report_rollback():
         "auto_rollback": {
             "action": "ROLLBACK",
             "outcome": "success",
+            "executed": True,
         },
         "policy_blocked": False,
     }
