@@ -134,7 +134,40 @@ func UpdateCacheMetrics(ageSeconds, eventCount int) {
 	GitHubCachedEventCount.Set(float64(eventCount))
 }
 
-// Middleware wraps an http.Handler to instrument requests (matches target-service pattern).
+// knownPaths are the routes event-tracker serves. Any other path is recorded as
+// "other": the middleware wraps the whole mux (including the "/" catch-all), and
+// the service is reachable by internet scanners, so labelling by the raw
+// r.URL.Path created a new time series for every probed URL (/.env,
+// /wp-login.php, ...). That unbounded cardinality grew Prometheus past its 1 GiB
+// limit and OOM-looped it in prod (Dec 2026).
+var knownPaths = map[string]bool{
+	"/": true, "/api/events": true, "/health": true, "/metrics": true,
+}
+
+// knownMethods bounds the method label the same way (clients can send any token).
+var knownMethods = map[string]bool{
+	http.MethodGet: true, http.MethodHead: true, http.MethodPost: true, http.MethodPut: true,
+	http.MethodPatch: true, http.MethodDelete: true, http.MethodOptions: true,
+}
+
+// RouteLabel maps a request path to a bounded label value.
+func RouteLabel(path string) string {
+	if knownPaths[path] {
+		return path
+	}
+	return "other"
+}
+
+// MethodLabel maps a request method to a bounded label value.
+func MethodLabel(method string) string {
+	if knownMethods[method] {
+		return method
+	}
+	return "other"
+}
+
+// Middleware wraps an http.Handler to instrument requests. Label values are
+// bounded (see RouteLabel) so hostile traffic cannot grow the series count.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -145,8 +178,9 @@ func Middleware(next http.Handler) http.Handler {
 		next.ServeHTTP(wrapped, r)
 
 		duration := time.Since(start)
-		HTTPRequestDuration.WithLabelValues(r.Method, r.URL.Path).Observe(duration.Seconds())
-		HTTPRequestsTotal.WithLabelValues(r.Method, r.URL.Path, strconv.Itoa(wrapped.statusCode)).Inc()
+		method, path := MethodLabel(r.Method), RouteLabel(r.URL.Path)
+		HTTPRequestDuration.WithLabelValues(method, path).Observe(duration.Seconds())
+		HTTPRequestsTotal.WithLabelValues(method, path, strconv.Itoa(wrapped.statusCode)).Inc()
 	})
 }
 

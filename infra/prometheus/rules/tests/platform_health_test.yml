@@ -1,0 +1,49 @@
+rule_files:
+  - ../platform_health.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: none, component: aether-guard-watchdog}
+            exp_annotations:
+              summary: "Heartbeat: the Prometheus → Alertmanager pipeline is working."
+              description: "Always firing on purpose. Alertmanager sends it to the listener's /watchdog endpoint every few minutes; if it stops arriving, the listener notifies a human that alerting itself is down.\n"
+
+  - interval: 1m
+    input_series:
+      - series: 'prometheus_tsdb_head_series{job="prometheus", instance="p"}'
+        values: '3000x20 60000x20'
+      - series: 'process_resident_memory_bytes{job="prometheus", instance="p"}'
+        values: '300000000x20 900000000x20'
+    alert_rule_test:
+      # Normal size: nothing fires.
+      - eval_time: 18m
+        alertname: PrometheusHighCardinality
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: PrometheusMemoryHigh
+        exp_alerts: []
+      # Grown at t=21m; must hold 15m before firing.
+      - eval_time: 30m
+        alertname: PrometheusHighCardinality
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: PrometheusHighCardinality
+        exp_alerts:
+          - exp_labels: {severity: warning, component: aether-guard-platform, job: prometheus, instance: p}
+            exp_annotations:
+              summary: "Prometheus holds 60k series in memory"
+              description: "Series count is far above this stack's normal few thousand, which usually means a metric label takes unbounded values (raw URL paths, user IDs). Find it with: topk(10, count by (__name__, job) ({__name__=~\".+\"})). Left alone, Prometheus grows until it hits its memory limit and OOM-loops.\n"
+      - eval_time: 37m
+        alertname: PrometheusMemoryHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, component: aether-guard-platform, job: prometheus, instance: p}
+            exp_annotations:
+              summary: "Prometheus is using 858.3MiB of memory"
+              description: "Prometheus is near its 1 GiB production memory limit. Above it, the kernel OOM-kills it, and the restart replays an ever-growing WAL, which can loop forever. Check PrometheusHighCardinality and prometheus_tsdb_head_series.\n"
