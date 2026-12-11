@@ -164,7 +164,9 @@ perform_rolling_update() {
     fi
 
     # Strategy: Update one service at a time to minimize downtime
-    SERVICES=("target-service" "listener" "agent")
+    # Every service CD builds an image for (cd.yml "Build & Push"). event-tracker
+    # was missing, so prod kept running a stale image and never got its fixes.
+    SERVICES=("target-service" "listener" "agent" "event-tracker")
 
     for service in "${SERVICES[@]}"; do
         log_info "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
