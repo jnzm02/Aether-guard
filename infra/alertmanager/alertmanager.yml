@@ -22,11 +22,23 @@ route:
   repeat_interval: 1h    # don't re-notify more than once per hour by default
 
   routes:
-    # Alerts about the agent itself must never reach the agent (it would run
-    # RCA on its own failure and might pick an action against the monitored
-    # service). They go to a human via the listener's /notify/humans (Telegram).
+    # Dead man's switch: the always-firing Watchdog goes to the listener every
+    # 5 minutes. If it stops arriving, the listener tells a human that alerting
+    # itself is down (Prometheus/Alertmanager crashed or OOM-looping).
     - matchers:
-        - component="aether-guard-agent"
+        - alertname="Watchdog"
+      receiver: "aether-guard-watchdog"
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 5m
+      continue: false
+
+    # Alerts about Aether-Guard itself (the agent, the monitoring platform) must
+    # never reach the agent (it would run RCA on its own failure and might pick
+    # an action against the monitored service). They go to a human via the
+    # listener's /notify/humans (Telegram).
+    - matchers:
+        - component=~"aether-guard-agent|aether-guard-platform"
       receiver: "aether-guard-humans"
       continue: false
 
@@ -46,6 +58,11 @@ route:
 
 # ── Receivers ─────────────────────────────────────────────────────────────────
 receivers:
+  - name: "aether-guard-watchdog"
+    webhook_configs:
+      - url: "http://listener:8081/watchdog"
+        send_resolved: false
+
   # Human-only receiver for agent self-monitoring. It goes to the listener's
   # /notify/humans endpoint, which forwards to Telegram and never enqueues the
   # alert for the agent. Unset TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID → the endpoint

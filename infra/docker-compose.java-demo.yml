@@ -22,7 +22,7 @@ services:
     image: aether-guard/target-service-java:latest
     container_name: target-service-java
     ports:
-      - "8085:8085"
+      - "127.0.0.1:8085:8085"
     environment:
       - SERVER_PORT=8085
     restart: unless-stopped
@@ -46,7 +46,7 @@ services:
       dockerfile: Dockerfile
     container_name: agent-java
     ports:
-      - "8092:8082"
+      - "127.0.0.1:8092:8082"
     env_file:
       - ../.env
     environment:

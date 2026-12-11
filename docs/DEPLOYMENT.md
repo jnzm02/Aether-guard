@@ -408,7 +408,7 @@ print('API key is valid!')
 
 - [ ] All 6 services running: `docker compose ps`
 - [ ] Health checks passing: `make health-check` (if using Makefile remotely)
-- [ ] Prometheus targets up: http://YOUR_SERVER_IP:9090/targets
+- [ ] Prometheus targets up: `ssh -L 9090:localhost:9090 user@YOUR_SERVER_IP`, then http://localhost:9090/targets (internal ports are bound to 127.0.0.1)
 - [ ] Grafana accessible: http://YOUR_SERVER_IP:3001 (admin / aether-guard)
 - [ ] Agent processing alerts: `curl http://localhost:8082/stats`
 - [ ] Firewall configured: `ufw status`

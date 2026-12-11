@@ -106,8 +106,14 @@ async def test_telegram_error_log_never_contains_the_bot_token(monkeypatch, capl
 @pytest.mark.parametrize("config", ["alertmanager.yml", "alertmanager-direct-webhook.yml"])
 def test_self_alerts_route_to_humans_endpoint_not_the_agent(config):
     cfg = yaml.safe_load((REPO / "infra" / "alertmanager" / config).read_text())
-    first = cfg["route"]["routes"][0]
-    assert first["matchers"] == ['component="aether-guard-agent"']
+    routes = cfg["route"]["routes"]
+    idx = next(i for i, r in enumerate(routes) if any("aether-guard-agent" in m for m in r["matchers"]))
+    # Only the Watchdog heartbeat may come before it (nothing that could catch
+    # a self-alert, like a severity route, may precede it).
+    assert all(r["matchers"] == ['alertname="Watchdog"'] for r in routes[:idx])
+    first = routes[idx]
+    assert first["matchers"] in (['component="aether-guard-agent"'],
+                                 ['component=~"aether-guard-agent|aether-guard-platform"'])
     assert first["receiver"] == "aether-guard-humans"
     assert first.get("continue", False) is False
 
