@@ -6,13 +6,27 @@ FROM maven:3.9-eclipse-temurin-21 AS builder
 
 WORKDIR /build
 
+# Maven Central rate-limits CI runners (HTTP 429 "Too Many Requests"), which
+# failed the CI stack build several times. Retry with backoff: artifacts already
+# downloaded stay in ~/.m2 within the same RUN, so each attempt resumes.
+SHELL ["/bin/bash", "-c"]
+ARG MVN_ATTEMPTS=5
+
 # Dependency layer (cached until pom.xml changes).
 COPY pom.xml ./
-RUN mvn -q -B -DskipTests dependency:go-offline
+RUN for i in $(seq 1 "$MVN_ATTEMPTS"); do \
+      mvn -q -B -DskipTests dependency:go-offline && exit 0; \
+      echo "dependency download failed (attempt $i/$MVN_ATTEMPTS), retrying in $((i * 15))s" >&2; \
+      sleep $((i * 15)); \
+    done; exit 1
 
-# Sources + package.
+# Sources + package (may still fetch plugins go-offline missed, so retry too).
 COPY src ./src
-RUN mvn -q -B -DskipTests package
+RUN for i in $(seq 1 "$MVN_ATTEMPTS"); do \
+      mvn -q -B -DskipTests package && exit 0; \
+      echo "package failed (attempt $i/$MVN_ATTEMPTS), retrying in $((i * 15))s" >&2; \
+      sleep $((i * 15)); \
+    done; exit 1
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
 FROM eclipse-temurin:21-jre
